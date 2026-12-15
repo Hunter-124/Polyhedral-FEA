@@ -230,6 +230,24 @@ TEST_CASE("symbolic LDLT count matches Eigen's stored factor") {
           static_cast<std::uint64_t>(ldlt.matrixL().nestedExpression().nonZeros()));
 }
 
+TEST_CASE("symbolic mesh cost matches an explicitly transformed MPC system") {
+    const auto mesh = box_hex_mesh(3, 2, 1, {1.0, 0.4, 0.2});
+    const auto ndof = 3 * static_cast<Eigen::Index>(mesh.nodes.size());
+    LinearConstraints constraints;
+    constraints.add({.slave_dof = 0, .masters = {{3, 0.25}, {9, 0.75}}});
+    constraints.add({.slave_dof = 1, .masters = {{3, 0.25}, {9, 0.75}}});
+    const auto transform = constraints.transform(ndof);
+    const auto stiffness = assemble_stiffness(mesh, Material{200e9, 0.3});
+    const Eigen::SparseMatrix<double> reduced = transform.transpose() * stiffness * transform;
+    const auto reference = analyze_solve_cost(reduced);
+    const auto estimate = analyze_solve_cost(mesh, Dirichlet{}, &constraints);
+    CHECK(estimate.nfree == ndof - 2);
+    CHECK(estimate.pattern_nnz == reference.pattern_nnz);
+    CHECK(estimate.factor_nnz == reference.factor_nnz);
+    CHECK(estimate.factor_flops == reference.factor_flops);
+    CHECK(estimate.cg_flops_per_iter == reference.cg_flops_per_iter);
+}
+
 TEST_CASE("structured solve result reports direct portable work") {
     const NodalMesh mesh = box_hex_mesh(2, 1, 1, {1.0, 0.2, 0.2});
     const Dirichlet bc = fixed_min_x(mesh);

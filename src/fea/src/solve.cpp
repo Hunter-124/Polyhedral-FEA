@@ -96,9 +96,9 @@ Eigen::VectorXd symmetric_diagonal_scaling(const Eigen::SparseMatrix<double>& sp
             }
         }
         // !(diag > 0) also rejects NaN; an SPD matrix needs a positive diagonal.
-        if (!(diag > 0.0)) {
+        if (!(diag > 0.0) || !std::isfinite(diag)) {
             throw FeaError(std::format(
-                "symmetric_diagonal_scaling: non-positive diagonal entry at index {} "
+                "symmetric_diagonal_scaling: non-positive or non-finite diagonal at index {} "
                 "(value={}); matrix is not SPD",
                 col, diag));
         }
@@ -182,11 +182,15 @@ std::string join_attempts(const std::vector<std::string>& attempts) {
 template <typename Precond>
 CgAttempt run_cg(const Eigen::SparseMatrix<double>& a, const Eigen::VectorXd& rhs,
                  const Precond& precond, double tol, int max_iters, int report_every,
+                 const Eigen::VectorXd& scaling, double physical_rhs_norm,
                  const std::function<void(int, int, double)>& on_progress) {
     CgAttempt result;
     result.x = Eigen::VectorXd::Zero(rhs.size());
     const double rhs_norm2 = rhs.squaredNorm();
-    if (!(rhs_norm2 > 0.0)) {
+    if (!std::isfinite(rhs_norm2)) {
+        return result;
+    }
+    if (rhs_norm2 == 0.0) {
         result.true_relative_residual = 0.0;
         result.stop = CgStop::kConverged;
         return result;
@@ -209,8 +213,9 @@ CgAttempt run_cg(const Eigen::SparseMatrix<double>& a, const Eigen::VectorXd& rh
     double rz = r.dot(z);
     bool breakdown = !(rz > 0.0);
     bool attainable_accuracy = false;
+    bool measured = true;
 
-    while (!breakdown && result.iterations < max_iters && r_norm2 > threshold) {
+    while (!breakdown && result.iterations < max_iters && tol < 1.0) {
         ap.noalias() = a * p;
         const double pap = p.dot(ap);
         if (!(pap > 0.0)) {
@@ -218,12 +223,18 @@ CgAttempt run_cg(const Eigen::SparseMatrix<double>& a, const Eigen::VectorXd& rh
             break;
         }
         const double alpha = rz / pap;
+        measured = false;
         result.x += alpha * p;
         r -= alpha * ap;
         r_norm2 = r.squaredNorm();
         ++result.iterations;
 
-        if (r_norm2 <= threshold) {
+        // Equilibration changes the norm. A small scaled residual may still
+        // miss the physical target, particularly on graded meshes. In that
+        // case keep the Krylov space instead of switching preconditioners.
+        if (r_norm2 <= threshold &&
+            (scaling.size() == 0 ||
+             r.cwiseQuotient(scaling).stableNorm() <= tol * physical_rhs_norm)) {
             // Recursive residuals lose their connection to b-A*x on long,
             // ill-conditioned solves. Never report success without measuring
             // the same residual that callers and campaign health gates see.
@@ -231,6 +242,7 @@ CgAttempt run_cg(const Eigen::SparseMatrix<double>& a, const Eigen::VectorXd& rh
             r = rhs;
             r.noalias() -= a * result.x;
             r_norm2 = r.squaredNorm();
+            measured = true;
             if (r_norm2 <= threshold) {
                 break;
             }
@@ -276,9 +288,12 @@ CgAttempt run_cg(const Eigen::SparseMatrix<double>& a, const Eigen::VectorXd& rh
 
     // The error/result contract is always based on the independently
     // recomputed residual, including iteration-limit and breakdown exits.
-    r = rhs;
-    r.noalias() -= a * result.x;
-    result.true_relative_residual = std::sqrt(r.squaredNorm() / rhs_norm2);
+    if (!measured) {
+        r = rhs;
+        r.noalias() -= a * result.x;
+        r_norm2 = r.squaredNorm();
+    }
+    result.true_relative_residual = std::sqrt(r_norm2 / rhs_norm2);
     if (result.true_relative_residual <= tol) {
         result.stop = CgStop::kConverged;
     } else if (attainable_accuracy) {
@@ -345,7 +360,24 @@ ReducedSolveResult solve_reduced_cg(const Eigen::SparseMatrix<double>& kff,
     phases.analyze_ms += elapsed_ms(equilibrate_start);
     const bool equilibrated = scaling.size() > 0;
     const Eigen::SparseMatrix<double>& a = equilibrated ? kff_hat : kff;
-    const Eigen::VectorXd& b = equilibrated ? rhs_hat : rhs;
+    // Keep dot products representable even when the load units make
+    // squaredNorm underflow or overflow. Leave ordinary solves bit-for-bit alone.
+    const double peak = (equilibrated ? rhs_hat : rhs).cwiseAbs().maxCoeff();
+    if (!std::isfinite(peak)) {
+        throw FeaError("solve_elastostatics: non-finite scaled load");
+    }
+    const bool normalize = peak > 0.0 && (peak < 1e-100 || peak > 1e100);
+    if (normalize) {
+        if (!equilibrated) {
+            rhs_hat = rhs;
+        }
+        rhs_hat /= peak;
+    }
+    const Eigen::VectorXd& b = equilibrated || normalize ? rhs_hat : rhs;
+    const double rhs_norm = rhs.stableNorm();
+    if (!std::isfinite(rhs_norm)) {
+        throw FeaError("solve_elastostatics: non-finite reduced load norm");
+    }
 
     std::vector<std::string> attempts;
     attempts.reserve(3);
@@ -361,18 +393,22 @@ ReducedSolveResult solve_reduced_cg(const Eigen::SparseMatrix<double>& kff,
                               name, options.cg_tol, options.cg_accept_tol, max_iters));
         const auto attempt_start = SolveClock::now();
         CgAttempt attempt = run_cg(a, b, preconditioner, options.cg_tol, max_iters,
-                                   report_every, options.on_progress);
-        phases.factorize_ms += elapsed_ms(attempt_start);
+                                   report_every, scaling, normalize ? rhs_norm / peak : rhs_norm,
+                                   options.on_progress);
         total_iterations += attempt.iterations;
-        if (equilibrated) {
+        if (normalize) {
+            attempt.x *= peak;
+        }
+        if (equilibrated || normalize) {
             // The honesty contract measures the physical system: unscale
             // x = S·x_hat, then independently recompute ‖b−K·x‖/‖b‖ in the
             // original space for the summary, acceptance, and throw paths.
-            attempt.x = scaling.cwiseProduct(attempt.x);
-            const double rhs_norm = rhs.norm();
+            if (equilibrated) {
+                attempt.x = scaling.cwiseProduct(attempt.x);
+            }
             if (rhs_norm > 0.0) {
                 const Eigen::VectorXd r = rhs - kff * attempt.x;
-                attempt.true_relative_residual = r.norm() / rhs_norm;
+                attempt.true_relative_residual = r.stableNorm() / rhs_norm;
             } else {
                 attempt.true_relative_residual = 0.0;
             }
@@ -383,6 +419,11 @@ ReducedSolveResult solve_reduced_cg(const Eigen::SparseMatrix<double>& kff,
             } else if (attempt.stop == CgStop::kConverged) {
                 attempt.stop = CgStop::kAttainableAccuracy;
             }
+        }
+        phases.factorize_ms += elapsed_ms(attempt_start);
+        if (!attempt.x.allFinite() || !std::isfinite(attempt.true_relative_residual)) {
+            attempt.true_relative_residual = std::numeric_limits<double>::infinity();
+            attempt.stop = CgStop::kBreakdown;
         }
         attempts.push_back(attempt_summary(name, attempt));
         const bool converged = attempt.stop == CgStop::kConverged;
@@ -402,7 +443,9 @@ ReducedSolveResult solve_reduced_cg(const Eigen::SparseMatrix<double>& kff,
     const std::string_view eq = equilibrated ? "equilibrated " : "";
     constexpr double kIcDefaultInitialShift = 1e-3;
     Eigen::IncompleteCholesky<double> ichol;
+    const auto ic_start = SolveClock::now();
     ichol.compute(a);
+    phases.analyze_ms += elapsed_ms(ic_start);
     if (ichol.info() == Eigen::Success) {
         const std::string name = std::format("{}incomplete Cholesky (shift={})", eq,
                                              ichol_shift_text(ichol, kIcDefaultInitialShift));
@@ -416,7 +459,9 @@ ReducedSolveResult solve_reduced_cg(const Eigen::SparseMatrix<double>& kff,
                               failed_shift, kIcRetryInitialShift));
 
         ichol.setInitialShift(kIcRetryInitialShift);
+        const auto retry_start = SolveClock::now();
         ichol.factorize(a); // reuse the already-computed AMD ordering
+        phases.analyze_ms += elapsed_ms(retry_start);
         if (ichol.info() == Eigen::Success) {
             const std::string name = std::format(
                 "{}shifted incomplete Cholesky (initial shift={}, final shift={})", eq,
@@ -438,7 +483,9 @@ ReducedSolveResult solve_reduced_cg(const Eigen::SparseMatrix<double>& kff,
         if (!attempts.empty() && ichol.info() == Eigen::Success) {
             emit_note("CG incomplete Cholesky target not met; using Jacobi");
         }
+        const auto jacobi_start = SolveClock::now();
         const Eigen::DiagonalPreconditioner<double> jacobi(a);
+        phases.analyze_ms += elapsed_ms(jacobi_start);
         run_attempt(equilibrated ? "equilibrated Jacobi" : "Jacobi", jacobi);
     }
 
@@ -647,6 +694,19 @@ ReducedSolveResult solve_reduced(const Eigen::SparseMatrix<double>& kff,
                                  const SolveCostEstimate& symbolic_cost) {
     const Eigen::Index nfree = kff.rows();
     const SolveMethod method = select_solve_method(nfree, options);
+    if (nfree == 0) {
+        // All displacements are prescribed. No factorization is needed, but
+        // the caller still recovers reactions from the assembled stiffness.
+        ReducedSolveResult prescribed;
+        prescribed.cost.method = method == SolveMethod::kCG ? "cg-ichol" : "direct";
+        if (method == SolveMethod::kCG && options.on_progress) {
+            options.on_progress(0, cg_iteration_budget(nfree, options), 0.0);
+        }
+        return prescribed;
+    }
+    if (!rhs.allFinite()) {
+        throw FeaError("solve_elastostatics: non-finite reduced load");
+    }
     if (method == SolveMethod::kCG) {
         return solve_reduced_cg(kff, rhs, options, symbolic_cost);
     }
@@ -797,6 +857,10 @@ LinearSolveResult solve_elastostatics(const NodalMesh& mesh, const Material& mat
     std::uint64_t kept = 0;
     for (Eigen::Index outer = 0; outer < k_system.outerSize(); ++outer) {
         const auto col = reduced[static_cast<std::size_t>(outer)];
+        const double prescribed = col < 0 ? system_dirichlet.at(outer) : 0.0;
+        if (col < 0 && prescribed == 0.0) {
+            continue;
+        }
         for (Eigen::SparseMatrix<double>::InnerIterator it(k_system, outer); it; ++it) {
             const auto row = reduced[static_cast<std::size_t>(it.row())];
             if (row < 0) {
@@ -806,7 +870,7 @@ LinearSolveResult solve_elastostatics(const NodalMesh& mesh, const Material& mat
                 ++column_counts[static_cast<std::size_t>(col) + 1];
                 ++kept;
             } else {
-                rhs[row] -= it.value() * system_dirichlet.at(outer);
+                rhs[row] -= it.value() * prescribed;
             }
         }
     }

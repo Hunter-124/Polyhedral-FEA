@@ -345,6 +345,47 @@ remain available under **Workspace → Developer / Test Lab** instead of
 consuming the default product surface. CI also launches this installed
 GUI under Xvfb.
 
+### Optional Qt desktop workspace
+
+`polymesh-studio` uses Qt 6 Widgets and the existing OpenGL viewport. It is
+an additional executable. The default build, CLI, library consumers and
+`polymesh-gui` do not require Qt. Keep using `polymesh-gui` for Test Lab,
+advisor playback and scripted captures.
+
+With the normal desktop dependencies and Qt 6.5+ Widgets and OpenGLWidgets
+installed, configure with Qt's compiler-matched installation prefix.
+
+```sh
+cmake -S . -B build-studio -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DPOLYMESH_WITH_GUI=ON -DPOLYMESH_WITH_OCC=ON -DPOLYMESH_WITH_STUDIO=ON \
+  -DCMAKE_PREFIX_PATH="/path/to/Qt/6.x/kit"
+cmake --build build-studio --target polymesh-studio
+```
+
+Run `build-studio/apps/gui/studio/polymesh-studio [part.step]` with the Qt
+and OpenCASCADE runtimes available. On Windows, use `windeployqt` from the
+matching Qt kit on the executable to stage Qt's DLLs and platform plugin.
+
+Choose **Try a loaded plate** for a complete example, or open a STEP or BRep
+part in metres. Pick a face and choose **Fix face**, then select another
+face, enter a total force in newtons and choose **Apply force**. Use
+**Preview mesh** or **Run solve**. Green supports and red load arrows label
+the assigned faces. The arrow shows the direction of the total face load.
+A dot inside a circle points toward you and a cross points away. Toggle
+**Markers** to hide the annotations.
+
+Results open on the deformed shape. **Auto** scales peak displacement to
+about 4% of the part diagonal, with a minimum of 1× and a maximum of 10⁹×.
+Enter a custom **Deformation scale**, choose **True 1×** for physical motion
+or **Original** for the undeformed shape. Scaling affects only the display.
+Switch fields above the viewport, check **Solver details** and save physical
+results with **Export VTU**.
+
+Choose **Edit simulation** in the top bar or click a marker to edit that
+face. **Back to results** restores the previous field and scale until the
+setup changes. Choose **Apply force** to commit a load edit. After changing
+the simulation, choose **Run solve** to compute new results.
+
 `dist/polymesh/bin/polymesh-webd` serves the browser companion on a local HTTP
 port: the same import → mesh → solve pipeline, with the mesh revealed cell by
 cell in the mesher's own emission order and the advisor's real activations

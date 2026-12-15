@@ -239,6 +239,8 @@ class Viewport {
 
     /// Texture handle to show via ImGui::Image.
     std::uint32_t texture() const { return color_texture_; }
+    /// Read-only source for a GPU blit into the desktop widget's framebuffer.
+    std::uint32_t framebuffer() const { return fbo_; }
 
     bool has_mesh_preview() const { return mesh_vertex_count_ > 0; }
     bool has_result() const { return !result_rest_.empty(); }

@@ -13,6 +13,7 @@ tarball are recorded in that archive's `lib/BUNDLED-LIBRARIES.txt`.
 | nlohmann/json | 3.11 or later | MIT | https://github.com/nlohmann/json |
 | Dear ImGui | 1.91.5-docking | MIT | https://github.com/ocornut/imgui |
 | GLFW | 3.4 | Zlib | https://www.glfw.org/ |
+| Qt Widgets and OpenGLWidgets (optional `polymesh-studio` only) | 6.5 or later | See the licensing terms for the selected Qt distribution | https://doc.qt.io/qt-6/licensing.html |
 | ONNX Runtime CPU | 1.28.0 | MIT; upstream third-party notices also apply | https://onnxruntime.ai/ |
 | Rubik | vendored font files | OFL-1.1 | https://github.com/googlefonts/rubik |
 | JetBrains Mono | vendored font file | OFL-1.1 | https://www.jetbrains.com/lp/mono/ |

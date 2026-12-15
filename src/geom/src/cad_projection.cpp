@@ -136,7 +136,7 @@ bool face_normal_at(const TopoDS_Face& face, const gp_Pnt& q, gp_Vec& n_out) {
 // ---------------------------------------------------------------------------
 
 /// BRepExtrema_DistShapeShape's default myEps.
-constexpr double kDistEps = Precision::Confusion();
+const double kDistEps = Precision::Confusion(); // Not constexpr in OCCT 7.8.
 
 struct DistSolution {
     double dist = 0.0;

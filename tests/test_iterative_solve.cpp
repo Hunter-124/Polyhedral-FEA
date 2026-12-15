@@ -94,7 +94,12 @@ TEST_CASE("default auto threshold keeps large systems on the direct path") {
     CHECK(defaults.method == SolveMethod::kAuto);
     CHECK(defaults.cg_threshold == kDefaultCgThreshold);
     CHECK(select_solve_method(8001, defaults) == SolveMethod::kDirect);
+#if defined(POLYMESH_WITH_CHOLMOD)
     CHECK(select_solve_method(50001, defaults) == SolveMethod::kDirect);
+#else
+    // The scalar SimplicialLDLT build retains the 50k cutoff.
+    CHECK(select_solve_method(50001, defaults) == SolveMethod::kCG);
+#endif
     CHECK(select_solve_method(kDefaultCgThreshold, defaults) == SolveMethod::kDirect);
     CHECK(select_solve_method(kDefaultCgThreshold + 1, defaults) == SolveMethod::kCG);
 }
@@ -503,6 +508,8 @@ TEST_CASE("symmetric_diagonal_scaling rejects a non-positive diagonal") {
     Eigen::SparseMatrix<double> b(2, 2);
     b.setFromTriplets(neg_diag.begin(), neg_diag.end());
     CHECK_THROWS_AS(symmetric_diagonal_scaling(b), polymesh::fea::FeaError);
+    b.coeffRef(0, 0) = std::numeric_limits<double>::infinity();
+    CHECK_THROWS_AS(symmetric_diagonal_scaling(b), polymesh::fea::FeaError);
 }
 
 TEST_CASE("equilibrated CG converges on a diagonally heterogeneous MPC system") {
@@ -541,8 +548,8 @@ TEST_CASE("equilibrated CG converges on a diagonally heterogeneous MPC system") 
     INFO(notes);
     CHECK(notes.find("equilibrated") != std::string::npos);
     // The completion residual is the true relative residual of the original
-    // (physical) system and must meet the acceptance contract.
-    CHECK(final_residual <= opt_cg.cg_accept_tol);
+    // (physical) system. Continue the recurrence until it meets the target.
+    CHECK(final_residual <= opt_cg.cg_tol);
 
     // The direct path solves the identical reduced system; CG must agree.
     SolveOptions opt_direct;
@@ -551,4 +558,58 @@ TEST_CASE("equilibrated CG converges on a diagonally heterogeneous MPC system") 
                                                          setup.loads, opt_direct, &constraints)
                                          .u;
     CHECK((u_cg - u_direct).norm() / u_direct.norm() < 1e-5);
+}
+
+TEST_CASE("CG preserves finite loads outside the squared norm range") {
+    const auto s = make_cantilever_hex(4, 2, 2);
+    SolveOptions opt;
+    opt.method = SolveMethod::kDirect;
+    const auto reference = solve_elastostatics(s.mesh, kSteel, s.bc, s.loads, opt);
+    opt.method = SolveMethod::kCG;
+    for (const double factor : {1e-200, 1e200}) {
+        CAPTURE(factor);
+        double residual = -1.0;
+        opt.on_progress = [&](int, int, double r) { residual = r; };
+        const auto solved = solve_elastostatics(s.mesh, kSteel, s.bc, factor * s.loads, opt);
+        CHECK((solved.u / factor - reference.u).norm() < 1e-7 * reference.u.norm());
+        CHECK(residual >= 0.0);
+        CHECK(residual <= opt.cg_tol);
+    }
+}
+
+TEST_CASE("CG reaches the physical residual target for a concentrated corner load") {
+    // A corner's small stiffness gives its load a large equilibration weight.
+    // Stopping on the scaled norm alone can miss the physical tolerance.
+    const auto mesh = box_hex_mesh(24, 8, 8, {1.0, 0.4, 0.4});
+    Dirichlet bc;
+    for (std::size_t i = 0; i < mesh.nodes.size(); ++i) {
+        if (mesh.nodes[i].x() == 0.0) {
+            bc.fix_node(static_cast<std::uint32_t>(i));
+        }
+    }
+    Eigen::VectorXd loads =
+        Eigen::VectorXd::Zero(3 * static_cast<Eigen::Index>(mesh.nodes.size()));
+    loads[loads.size() - 1] = -10.0;
+    SolveOptions options;
+    options.method = SolveMethod::kCG;
+    options.cg_accept_tol = options.cg_tol;
+    const auto result = solve_elastostatics(mesh, kSteel, bc, loads, options);
+    const Eigen::VectorXd residual =
+        assemble_stiffness(mesh, kSteel) * result.u - loads - result.reactions;
+    CHECK(residual.norm() / loads.norm() <= options.cg_tol);
+}
+
+TEST_CASE("fully prescribed systems recover support reactions without a factorization") {
+    auto s = make_cantilever_hex(1, 1, 1);
+    for (std::size_t i = 0; i < s.mesh.nodes.size(); ++i) {
+        s.bc.fix_node(static_cast<std::uint32_t>(i));
+    }
+    for (auto method : {SolveMethod::kDirect, SolveMethod::kCG}) {
+        SolveOptions opt;
+        opt.method = method;
+        const auto solved = solve_elastostatics(s.mesh, kSteel, s.bc, s.loads, opt);
+        CHECK(solved.u.isZero());
+        CHECK(solved.reactions.isApprox(-s.loads));
+        CHECK(solved.cost.cg_iterations == 0);
+    }
 }

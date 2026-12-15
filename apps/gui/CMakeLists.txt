@@ -111,6 +111,7 @@ target_include_directories(polymesh-gui PRIVATE
 target_link_libraries(polymesh-gui
     PRIVATE
         polymesh::pipeline
+        polymesh::advisor_cost # shared advisor types even without ONNX inference
         gui_testlab_data
         imgui_lib
         ${POLYMESH_GUI_GL_LIBS}
@@ -150,4 +151,10 @@ install(FILES
 if(TARGET polymesh::advisor)
     target_link_libraries(polymesh-gui PRIVATE polymesh::advisor)
     polymesh_stage_onnxruntime(polymesh-gui)
+endif()
+
+# Keep Qt discovery and its deployment rules local to the opt-in application.
+option(POLYMESH_WITH_STUDIO "Build the Qt 6 desktop study workspace" OFF)
+if(POLYMESH_WITH_STUDIO)
+    add_subdirectory(studio)
 endif()

@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <span>
 #include <vector>
 
 namespace polymesh::fea {
@@ -289,6 +290,9 @@ Eigen::SparseMatrix<double> free_dof_pattern(const NodalMesh& mesh, const Dirich
         }
     }
 
+    if (nfree > std::numeric_limits<int>::max()) {
+        throw FeaError("analyze_solve_cost: free DOF count exceeds Eigen's int index range");
+    }
     std::map<std::uint32_t, const LinearConstraint*> slave_entries;
     if (has_constraints) {
         for (const auto& constraint : constraints->entries()) {
@@ -322,9 +326,7 @@ Eigen::SparseMatrix<double> free_dof_pattern(const NodalMesh& mesh, const Dirich
     };
 
     // Per-element free-DOF images, then the union of their local x local
-    // blocks, built by counting straight into compressed storage. Linear in
-    // element count: no per-element exact-size reserve (which defeats geometric
-    // growth and goes quadratic) and no Triplet list.
+    // blocks. Store each local list once, regardless of how many columns use it.
     std::vector<int> flat_locals;
     std::vector<std::size_t> local_offsets;
     local_offsets.reserve(mesh.elements.size() + 1);
@@ -351,80 +353,69 @@ Eigen::SparseMatrix<double> free_dof_pattern(const NodalMesh& mesh, const Dirich
         }
     }
 
-    const auto n_elements = mesh.elements.size();
-    std::vector<std::uint64_t> column_offsets(static_cast<std::size_t>(nfree) + 1, 0);
-    for (std::size_t e = 0; e < n_elements; ++e) {
-        const auto begin = local_offsets[e];
-        const auto width = local_offsets[e + 1] - begin;
-        for (std::size_t i = 0; i < width; ++i) {
-            column_offsets[static_cast<std::size_t>(flat_locals[begin + i]) + 1] += width;
-        }
+    // Invert the element lists once. A column is the union of the elements
+    // containing that DOF, including its own diagonal even for isolated DOFs.
+    // Mark rows as we go so shared nodes never create duplicate storage.
+    const auto n = static_cast<std::size_t>(nfree);
+    std::vector<std::size_t> offsets(n + 1, 0);
+    for (int dof : flat_locals) {
+        ++offsets[static_cast<std::size_t>(dof) + 1];
     }
-    for (Eigen::Index dof = 0; dof < nfree; ++dof) {
-        ++column_offsets[static_cast<std::size_t>(dof) + 1]; // explicit diagonal
-    }
-    for (Eigen::Index dof = 0; dof < nfree; ++dof) {
-        column_offsets[static_cast<std::size_t>(dof) + 1] +=
-            column_offsets[static_cast<std::size_t>(dof)];
-    }
-    std::vector<int> rows(static_cast<std::size_t>(column_offsets.back()));
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    std::vector<std::size_t> incident(flat_locals.size());
     {
-        std::vector<std::uint64_t> cursor(column_offsets.begin(), column_offsets.end() - 1);
-        for (std::size_t e = 0; e < n_elements; ++e) {
-            const auto begin = local_offsets[e];
-            const auto width = local_offsets[e + 1] - begin;
-            for (std::size_t i = 0; i < width; ++i) {
-                auto& at = cursor[static_cast<std::size_t>(flat_locals[begin + i])];
-                for (std::size_t j = 0; j < width; ++j) {
-                    rows[static_cast<std::size_t>(at++)] = flat_locals[begin + j];
-                }
+        auto cursor = offsets;
+        for (std::size_t e = 0; e < mesh.elements.size(); ++e) {
+            for (auto k = local_offsets[e]; k < local_offsets[e + 1]; ++k) {
+                incident[cursor[static_cast<std::size_t>(flat_locals[k])]++] = e;
             }
-        }
-        for (Eigen::Index dof = 0; dof < nfree; ++dof) {
-            rows[static_cast<std::size_t>(cursor[static_cast<std::size_t>(dof)]++)] =
-                static_cast<int>(dof);
         }
     }
 
-    std::vector<std::uint64_t> unique_offsets(static_cast<std::size_t>(nfree) + 1, 0);
-    for (Eigen::Index dof = 0; dof < nfree; ++dof) {
-        const auto du = static_cast<std::size_t>(dof);
-        const auto begin = rows.begin() + static_cast<std::ptrdiff_t>(column_offsets[du]);
-        const auto end = rows.begin() + static_cast<std::ptrdiff_t>(column_offsets[du + 1]);
-        std::sort(begin, end);
-        unique_offsets[du + 1] =
-            unique_offsets[du] +
-            static_cast<std::uint64_t>(std::distance(begin, std::unique(begin, end)));
-    }
-    const auto nnz = unique_offsets.back();
-    if (nnz > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
-        throw FeaError("analyze_solve_cost: reduced pattern exceeds Eigen's int index range");
-    }
     Eigen::SparseMatrix<double> pattern(nfree, nfree);
-    pattern.resizeNonZeros(static_cast<Eigen::Index>(nnz));
-    int* const outer = pattern.outerIndexPtr();
-    int* const inner = pattern.innerIndexPtr();
-    double* const values = pattern.valuePtr();
-    for (Eigen::Index dof = 0; dof < nfree; ++dof) {
-        const auto du = static_cast<std::size_t>(dof);
-        outer[du] = static_cast<int>(unique_offsets[du]);
-        const auto src = rows.begin() + static_cast<std::ptrdiff_t>(column_offsets[du]);
-        const auto count = unique_offsets[du + 1] - unique_offsets[du];
-        for (std::uint64_t k = 0; k < count; ++k) {
-            const auto at = unique_offsets[du] + k;
-            inner[at] = *(src + static_cast<std::ptrdiff_t>(k));
-            values[at] = 1.0;
+    std::vector<int> seen(n, -1);
+    std::vector<int> rows;
+    std::vector<int> indices;
+    const auto elements = [&](std::size_t col) {
+        return std::span<const std::size_t>(incident).subspan(
+            offsets[col], offsets[col + 1] - offsets[col]);
+    };
+    for (std::size_t col = 0; col < n; ++col) {
+        // The three axes of a node usually have identical incident elements,
+        // and therefore the exact same sorted row list. MPCs can split them.
+        const auto current = elements(col);
+        if (col == 0 || current.empty() || !std::ranges::equal(current, elements(col - 1))) {
+            const int c = static_cast<int>(col);
+            rows.clear();
+            rows.push_back(c);
+            seen[col] = c;
+            for (const auto e : current) {
+                for (auto k = local_offsets[e]; k < local_offsets[e + 1]; ++k) {
+                    const int row = flat_locals[k];
+                    auto& mark = seen[static_cast<std::size_t>(row)];
+                    if (mark != c) {
+                        mark = c;
+                        rows.push_back(row);
+                    }
+                }
+            }
+            std::sort(rows.begin(), rows.end());
         }
+        if (rows.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) -
+                              indices.size()) {
+            throw FeaError("analyze_solve_cost: reduced pattern exceeds Eigen's int index range");
+        }
+        indices.insert(indices.end(), rows.begin(), rows.end());
+        pattern.outerIndexPtr()[col + 1] = static_cast<int>(indices.size());
     }
-    outer[static_cast<std::size_t>(nfree)] = static_cast<int>(nnz);
+    pattern.resizeNonZeros(static_cast<Eigen::Index>(indices.size()));
+    std::copy(indices.begin(), indices.end(), pattern.innerIndexPtr());
+    std::fill_n(pattern.valuePtr(), indices.size(), 1.0);
     return pattern;
 }
 
-} // namespace
-
-SolveCostEstimate analyze_solve_cost(const Eigen::SparseMatrix<double>& pattern_only_kff) {
+SolveCostEstimate analyze_symmetric_pattern(const Eigen::SparseMatrix<double>& pattern) {
     SolveCostEstimate out;
-    const Eigen::SparseMatrix<double> pattern = normalized_symmetric_pattern(pattern_only_kff);
     out.nfree = pattern.rows();
     out.pattern_nnz = static_cast<std::uint64_t>(pattern.nonZeros());
     if (pattern.rows() == 0) {
@@ -450,19 +441,19 @@ SolveCostEstimate analyze_solve_cost(const Eigen::SparseMatrix<double>& pattern_
         out.factor_flops += cholesky_column_size * cholesky_column_size;
     }
 
-    std::uint64_t ichol_lower_nnz = 0;
-    for (Eigen::Index col = 0; col < pattern.outerSize(); ++col) {
-        for (Eigen::SparseMatrix<double>::InnerIterator it(pattern, col); it; ++it) {
-            if (it.row() >= it.col()) {
-                ++ichol_lower_nnz;
-            }
-        }
-    }
+    // Every off-diagonal is paired and every diagonal is present.
+    const auto ichol_lower_nnz = (out.pattern_nnz + static_cast<std::uint64_t>(out.nfree)) / 2;
     const double nfree = static_cast<double>(out.nfree);
     out.cg_flops_per_iter = 2.0 * static_cast<double>(out.pattern_nnz) +
                             2.0 * static_cast<double>(ichol_lower_nnz) + 10.0 * nfree;
     out.cg_bytes_per_iter = 12.0 * static_cast<double>(out.pattern_nnz) + 6.0 * 8.0 * nfree;
     return out;
+}
+
+} // namespace
+
+SolveCostEstimate analyze_solve_cost(const Eigen::SparseMatrix<double>& pattern_only_kff) {
+    return analyze_symmetric_pattern(normalized_symmetric_pattern(pattern_only_kff));
 }
 
 double estimate_direct_solve_bytes(const SolveCostEstimate& estimate) {
@@ -474,7 +465,9 @@ double estimate_direct_solve_bytes(const SolveCostEstimate& estimate) {
 }
 SolveCostEstimate analyze_solve_cost(const NodalMesh& mesh, const Dirichlet& dirichlet,
                                      const LinearConstraints* constraints) {
-    return analyze_solve_cost(free_dof_pattern(mesh, dirichlet, constraints));
+    // Element cliques are symmetric by construction. Skip the generic input
+    // path's per-entry symmetry checks and full sparse matrix copy.
+    return analyze_symmetric_pattern(free_dof_pattern(mesh, dirichlet, constraints));
 }
 
 } // namespace polymesh::fea

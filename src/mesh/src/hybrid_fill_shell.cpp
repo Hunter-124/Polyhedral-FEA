@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace polymesh::mesh::detail {
@@ -126,31 +127,115 @@ TetShellTopology tet_shell_topology(const std::vector<std::array<std::uint32_t, 
 
 bool restrict_kill_to_shell(const std::vector<std::array<std::uint32_t, 4>>& tets,
                             std::vector<char>& kill, int max_rounds) {
-    const auto entry = tet_shell_topology(tets);
-    const auto proposed = kill;
-    const std::size_t n_proposed =
-        static_cast<std::size_t>(std::count(kill.begin(), kill.end(), static_cast<char>(1)));
-    // A slit is local: the repair may not grow the deletion without bound.
-    const std::size_t kill_ceiling = 3 * n_proposed + 64;
-
-    std::vector<std::array<std::uint32_t, 4>> survivors;
-    std::vector<std::size_t> survivor_index;
-    survivors.reserve(tets.size());
-    survivor_index.reserve(tets.size());
+    // Every question below is LOCAL to the proposed deletion. A deletion only
+    // changes the use count of the faces of the deleted tets, so the only
+    // edges whose torn state can change are the edges of those tets, and the
+    // torn state of one edge is decided by the tets around it. Each call used
+    // to rebuild the face and edge census of the whole mesh several times —
+    // twice per round — which made the void carve and collapse rounds the most
+    // expensive part of a thin-walled fill. One node-to-tet incidence answers
+    // the same questions for the cells that matter.
+    std::uint32_t n_nodes = 0;
+    for (const auto& t : tets) {
+        fill_progress_poll();
+        for (const auto ni : t) {
+            n_nodes = std::max(n_nodes, ni + 1);
+        }
+    }
+    std::vector<std::uint32_t> start(static_cast<std::size_t>(n_nodes) + 1, 0);
+    for (const auto& t : tets) {
+        for (const auto ni : t) {
+            ++start[ni + 1];
+        }
+    }
+    for (std::size_t i = 0; i < n_nodes; ++i) {
+        start[i + 1] += start[i];
+    }
+    std::vector<std::uint32_t> incident(start.back());
+    {
+        std::vector<std::uint32_t> fill(start.begin(), start.end() - 1);
+        for (std::size_t ti = 0; ti < tets.size(); ++ti) {
+            fill_progress_poll();
+            for (const auto ni : tets[ti]) {
+                incident[fill[ni]++] = static_cast<std::uint32_t>(ti);
+            }
+        }
+    }
+    const auto has = [](const std::array<std::uint32_t, 4>& t, std::uint32_t n) {
+        return t[0] == n || t[1] == n || t[2] == n || t[3] == n;
+    };
+    // Is edge (a, b) torn among the tets `alive` admits? The faces through the
+    // edge all belong to tets containing both ends; a face used once is a
+    // boundary face, and an edge on a boundary face is torn unless exactly two
+    // boundary faces meet there.
+    std::vector<std::pair<std::uint32_t, int>> fan;
+    const auto torn = [&](std::uint32_t a, std::uint32_t b, bool after) {
+        fan.clear();
+        for (std::uint32_t at = start[a]; at < start[a + 1]; ++at) {
+            const auto ti = incident[at];
+            if (after && kill[ti]) {
+                continue;
+            }
+            const auto& t = tets[ti];
+            if (!has(t, b)) {
+                continue;
+            }
+            for (const auto c : t) {
+                if (c == a || c == b) {
+                    continue;
+                }
+                auto it = std::find_if(fan.begin(), fan.end(),
+                                       [c](const auto& e) { return e.first == c; });
+                if (it == fan.end()) {
+                    fan.emplace_back(c, 1);
+                } else {
+                    ++it->second;
+                }
+            }
+        }
+        int boundary = 0;
+        for (const auto& [c, uses] : fan) {
+            if (uses == 1) {
+                ++boundary;
+            }
+        }
+        return boundary != 0 && boundary != 2;
+    };
+    // Is face (x, y, z) of surviving tet `self` exposed, i.e. used by no other
+    // surviving tet?
+    const auto exposed = [&](std::size_t self, std::uint32_t x, std::uint32_t y,
+                             std::uint32_t z) {
+        for (std::uint32_t at = start[x]; at < start[x + 1]; ++at) {
+            const auto ti = incident[at];
+            if (ti == self || kill[ti]) {
+                continue;
+            }
+            if (has(tets[ti], y) && has(tets[ti], z)) {
+                return false;
+            }
+        }
+        return true;
+    };
     const auto fresh_tears = [&]() {
-        survivors.clear();
-        survivor_index.clear();
+        std::unordered_set<std::uint64_t> candidates;
         for (std::size_t ti = 0; ti < tets.size(); ++ti) {
             fill_progress_poll();
             if (!kill[ti]) {
-                survivors.push_back(tets[ti]);
-                survivor_index.push_back(ti);
+                continue;
+            }
+            const auto& t = tets[ti];
+            for (std::size_t i = 0; i < 4; ++i) {
+                for (std::size_t j = i + 1; j < 4; ++j) {
+                    candidates.insert(pack_edge(t[i], t[j]));
+                }
             }
         }
         std::unordered_set<std::uint64_t> fresh;
-        for (const auto e : tet_shell_topology(survivors).torn) {
+        for (const auto e : candidates) {
             fill_progress_poll();
-            if (entry.torn.count(e) == 0) {
+            const auto a = static_cast<std::uint32_t>(e >> 32);
+            const auto b = static_cast<std::uint32_t>(e & 0xffffffffu);
+            if (torn(a, b, /*after=*/true) && !torn(a, b, /*after=*/false)) {
                 fresh.insert(e);
             }
         }
@@ -168,6 +253,11 @@ bool restrict_kill_to_shell(const std::vector<std::array<std::uint32_t, 4>>& tet
         return false;
     };
 
+    const auto proposed = kill;
+    const std::size_t n_proposed =
+        static_cast<std::size_t>(std::count(kill.begin(), kill.end(), static_cast<char>(1)));
+    // A slit is local: the repair may not grow the deletion without bound.
+    const std::size_t kill_ceiling = 3 * n_proposed + 64;
     std::size_t killed = n_proposed;
     for (int round = 0; round < max_rounds; ++round) {
         fill_progress_poll();
@@ -175,47 +265,40 @@ bool restrict_kill_to_shell(const std::vector<std::array<std::uint32_t, 4>>& tet
         if (fresh.empty()) {
             return true;
         }
-        // Free-face count per survivor: a survivor at a fresh tear carrying two
-        // or more exposed faces is the stranded spike.
-        std::unordered_map<std::uint64_t, int> face_use;
-        face_use.reserve(survivors.size() * 2);
-        const auto face_hash = [](std::uint32_t a, std::uint32_t b, std::uint32_t c) {
-            std::array<std::uint32_t, 3> v{{a, b, c}};
-            std::sort(v.begin(), v.end());
-            std::uint64_t h = v[0];
-            h = h * 1000003U + v[1];
-            h = h * 1000003U + v[2];
-            return h;
-        };
-        for (std::size_t work_done = 0; const auto& t : survivors) {
-            if (active_fill_progress != nullptr)
-                fill_progress_poll(work_done++, survivors.size());
-            for (const auto& f : kTetFaces) {
-                ++face_use[face_hash(t[static_cast<std::size_t>(f[0])],
-                                     t[static_cast<std::size_t>(f[1])],
-                                     t[static_cast<std::size_t>(f[2])])];
-            }
-        }
-        std::size_t extended = 0;
-        for (std::size_t si = 0; si < survivors.size(); ++si) {
-            fill_progress_poll();
-            const auto& t = survivors[si];
-            if (!touches_any(t, fresh)) {
-                continue;
-            }
-            int free_faces = 0;
-            for (const auto& f : kTetFaces) {
-                if (face_use[face_hash(t[static_cast<std::size_t>(f[0])],
-                                       t[static_cast<std::size_t>(f[1])],
-                                       t[static_cast<std::size_t>(f[2])])] == 1) {
-                    ++free_faces;
+        // A survivor at a fresh tear carrying two or more exposed faces is the
+        // stranded spike. Every survivor touching a fresh edge contains both of
+        // its ends, so the fresh edges' fans are the whole candidate set; the
+        // exposure test reads the survivors as they stood at the start of the
+        // round, so the decisions are collected first and applied after.
+        std::vector<std::uint32_t> stranded;
+        for (const auto e : fresh) {
+            const auto a = static_cast<std::uint32_t>(e >> 32);
+            const auto b = static_cast<std::uint32_t>(e & 0xffffffffu);
+            for (std::uint32_t at = start[a]; at < start[a + 1]; ++at) {
+                const auto ti = incident[at];
+                if (kill[ti] || !has(tets[ti], b)) {
+                    continue;
+                }
+                const auto& t = tets[ti];
+                int free_faces = 0;
+                for (const auto& f : kTetFaces) {
+                    if (exposed(ti, t[static_cast<std::size_t>(f[0])],
+                                t[static_cast<std::size_t>(f[1])],
+                                t[static_cast<std::size_t>(f[2])])) {
+                        ++free_faces;
+                    }
+                }
+                if (free_faces >= 2) {
+                    stranded.push_back(ti);
                 }
             }
-            if (free_faces >= 2) {
-                kill[survivor_index[si]] = 1;
-                ++extended;
-            }
         }
+        std::sort(stranded.begin(), stranded.end());
+        stranded.erase(std::unique(stranded.begin(), stranded.end()), stranded.end());
+        for (const auto ti : stranded) {
+            kill[ti] = 1;
+        }
+        const std::size_t extended = stranded.size();
         killed += extended;
         if (extended == 0 || killed > kill_ceiling) {
             break;

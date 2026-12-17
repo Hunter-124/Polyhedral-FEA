@@ -534,6 +534,7 @@ void project_refined_lattice(GradedFillState& s) {
                 }
             }
             const double vol_eps = 1e-14 * hc * hc * hc;
+            const TetInversionCells inversion_cells{out.mesh.tets, skin_tets, vol_eps};
             snap_boundary_nodes(
                 surface, out.mesh.nodes, pre_snap, hc,
                 [&](std::set<std::uint32_t>& offenders) {
@@ -550,7 +551,7 @@ void project_refined_lattice(GradedFillState& s) {
                     }
                 },
                 /*max_move_frac=*/1.05, /*passes=*/5, features, {}, {},
-                /*defer_coupled=*/false, projection, {}, mirror);
+                /*defer_coupled=*/false, projection, {}, mirror, &inversion_cells);
             for (auto& n : out.mesh.tets) {
                 const double v = tet_signed_volume(out.mesh.nodes[n[0]], out.mesh.nodes[n[1]],
                                                    out.mesh.nodes[n[2]], out.mesh.nodes[n[3]]);

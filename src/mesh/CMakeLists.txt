@@ -25,6 +25,7 @@ add_library(polymesh_mesh
     src/octa_fill.cpp
     src/transition_fill.cpp
     src/local_refine.cpp
+    src/conforming_fill.cpp
     src/varyhedron_fill.cpp
     src/wall_project.cpp
     src/geogram_clip.cpp

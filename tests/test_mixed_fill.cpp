@@ -288,6 +288,33 @@ TEST_CASE("a resolvable bore wall cannot be absorbed when the coarse fill closes
     REQUIRE(refused);
 }
 
+TEST_CASE("a narrow fold gap stays open when a void carve cannot close every tear",
+          "[cad][mesh][geometry-completeness]") {
+    if (!polymesh::geom::occ_enabled()) {
+        SKIP("OpenCASCADE disabled");
+    }
+    // A 1.6 thick strip folded over a 1.0 gap, 10 wide. A few tears the carve
+    // could not extend away used to put back all it had taken out: the gap
+    // filled, and the 19% volume error refused the part.
+    const auto model = pipeline::Model::load("tests/fixtures/parts/hairpin_gap.step");
+    constexpr double h = 1.6;
+    const auto plan = pipeline::build_refinement_plan(model, h, {}, true, true, 0);
+    const auto filled = pipeline::volume_mesh(model, h, pipeline::VolumeMesher::kGradedTet,
+                                              /*skin_layers=*/2, /*feature_refine=*/true,
+                                              plan.refine_seeds, plan.seed_band);
+    // The middle of the gap, from the open end to the bend.
+    std::size_t bridging = 0;
+    for (const auto& element : filled.mesh.elements) {
+        Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+        for (const auto n : element.nodes) {
+            centroid += filled.mesh.nodes[n];
+        }
+        centroid /= static_cast<double>(element.nodes.size());
+        bridging += centroid.x() < 20.0 && centroid.z() > 1.8 && centroid.z() < 2.4;
+    }
+    CHECK(bridging == 0);
+}
+
 TEST_CASE("box-hole bore survives the coarse-grid parity ladder",
           "[cad][hybrid][geometry-completeness]") {
     constexpr char kBoxHole[] = "bench/geometries/corpus/primitives/box_hole_s0.step";

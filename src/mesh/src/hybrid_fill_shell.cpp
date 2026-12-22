@@ -127,7 +127,6 @@ TetShellTopology tet_shell_topology(const std::vector<std::array<std::uint32_t, 
 bool restrict_kill_to_shell(const std::vector<std::array<std::uint32_t, 4>>& tets,
                             std::vector<char>& kill, int max_rounds) {
     const auto entry = tet_shell_topology(tets);
-    const auto proposed = kill;
     const std::size_t n_proposed =
         static_cast<std::size_t>(std::count(kill.begin(), kill.end(), static_cast<char>(1)));
     // A slit is local: the repair may not grow the deletion without bound.
@@ -222,8 +221,9 @@ bool restrict_kill_to_shell(const std::vector<std::array<std::uint32_t, 4>>& tet
         }
     }
 
-    // Extension did not close it. Fall back to backfilling the minimum.
-    kill = proposed;
+    // Extension did not close every tear. Backfill only at the ones it left:
+    // starting over from the proposal would revive material at the tears it
+    // did close, and across a narrow gap that material is a bridge.
     for (int round = 0; round < max_rounds; ++round) {
         fill_progress_poll();
         const auto fresh = fresh_tears();

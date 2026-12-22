@@ -110,6 +110,12 @@ struct NodalMesh {
     /// Removes orphan DOFs that make K singular (graded LEB / packing debris).
     /// Returns number of nodes removed.
     std::size_t compact_unused_nodes();
+
+    /// In an all-tet mesh, drop groups of fewer than 8 tets that share no face
+    /// with the rest. Held by an edge or a corner at most, they swing freely:
+    /// a zero-frequency motion that stops an eigensolve converging.
+    /// Returns number of elements removed.
+    std::size_t drop_loose_tets();
 };
 
 } // namespace polymesh::fea

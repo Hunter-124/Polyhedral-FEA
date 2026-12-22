@@ -2163,8 +2163,12 @@ static VolumeMeshOutput volume_mesh_impl(
     }
     // Graded LEB / packing can leave orphan node slots (no element refs) that
     // inject zero-stiffness free DOFs and singular K — drop them always.
+    const std::size_t n_loose = out.mesh.drop_loose_tets();
+    if (n_loose > 0) {
+        out.mesher_note += std::format(" | loose_tets_dropped={}", n_loose);
+    }
     const std::size_t n_orphans = out.mesh.compact_unused_nodes();
-    if (n_orphans > 0) {
+    if (n_loose > 0 || n_orphans > 0) {
         out.mesher_note += std::format(" | compact_orphans={}", n_orphans);
         out.boundary_quads = fea::extract_boundary_faces(out.mesh);
         // compact_unused_nodes() renumbered the nodes, so the map built above

@@ -473,3 +473,24 @@ TEST_CASE("fill-stage guard names a remedy that works",
     REQUIRE(remedy.fill_geometry_volume.available);
     CHECK(remedy.fill_geometry_volume.relative_error < 0.1);
 }
+TEST_CASE("a tet that hangs by an edge is dropped, a tiny mesh is kept") {
+    fea::NodalMesh mesh;
+    const auto tet = [](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        return fea::NodalElement(fea::ElementType::kTet4, {a, b, c, d});
+    };
+    for (std::uint32_t n = 0; n < 15; ++n) {
+        mesh.nodes.emplace_back(n, n * n, n * n * n);
+    }
+    for (std::uint32_t n = 0; n < 10; ++n) {
+        mesh.elements.push_back(tet(n, n + 1, n + 2, n + 3));
+    }
+    CHECK(mesh.drop_loose_tets() == 0);
+    mesh.elements.insert(mesh.elements.begin() + 4, tet(5, 6, 13, 14));
+    CHECK(mesh.drop_loose_tets() == 1);
+    CHECK(mesh.elements.size() == 10);
+    CHECK(mesh.elements[4].nodes.front() == 4);
+    CHECK(mesh.compact_unused_nodes() == 2);
+
+    mesh.elements = {tet(0, 1, 2, 3), tet(0, 1, 4, 5)};
+    CHECK(mesh.drop_loose_tets() == 0);
+}

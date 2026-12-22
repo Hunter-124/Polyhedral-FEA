@@ -257,9 +257,10 @@ void snap_round(GradedFillState& s) {
             offenders.insert(n.begin(), n.end());
         }
     };
+    const TetInversionCells inversion_cells{out.mesh.tets, skin_tets, vol_eps};
     snap_boundary_nodes(surface, out.mesh.nodes, snap_nodes, hc, collect_invert,
                         /*max_move_frac=*/1.15, /*passes=*/7, features, {}, {},
-                        /*defer_coupled=*/false, projection, {}, mirror);
+                        /*defer_coupled=*/false, projection, {}, mirror, &inversion_cells);
     // Straggler rescue. The compatibility ladder's last resort is a full
     // retreat to the raw lattice site, and a node can stay there behind
     // all-boundary cap tets pinned at the shape floor, which neither the

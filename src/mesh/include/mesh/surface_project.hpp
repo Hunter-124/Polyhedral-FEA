@@ -136,6 +136,19 @@ struct SnapStats {
 /// Collect every node that participates in an invalid element. Used for the
 /// initial/final global validity sweeps.
 using CollectOffendersFn = std::function<void(std::set<std::uint32_t>& offenders)>;
+/// The cells a tet-only `CollectOffendersFn` scans, stated as data: offenders
+/// are the corners of every `tets[cells[i]]` whose signed volume is not above
+/// `vol_eps`. A caller whose collector is exactly that hands this to
+/// `snap_boundary_nodes`, and the compatibility path then keeps the offender
+/// set incrementally — only the cells around the node it just moved — instead
+/// of re-scanning every cell after each move. Same offenders, same order, same
+/// result; the rescan was quadratic in the number of retreating nodes, which
+/// is most of a thin wall's boundary.
+struct TetInversionCells {
+    std::span<const std::array<std::uint32_t, 4>> tets;
+    std::span<const std::size_t> cells;
+    double vol_eps = 0.0;
+};
 using RepairInteriorFn = std::function<void()>;
 /// Fast local validity query used while line-searching one moved node. The
 /// caller should inspect only elements incident to `node`; omitting it keeps the
@@ -202,6 +215,9 @@ void sort_mirror_canonical(const std::vector<Eigen::Vector3d>& nodes,
 /// @param mirror Optional verified reflection symmetry: every projection,
 ///        closest-point and feature-capture query is answered in the canonical
 ///        octant and reflected back, so mirrored nodes snap to mirrored targets.
+/// @param inversion_cells Optional: what `collect_offenders` scans, as data
+///        (see TetInversionCells). Only read by the compatibility path (no
+///        `node_offends`), which it makes incremental without changing a result.
 SnapStats snap_boundary_nodes(
     const geom::TriSurface& surface, std::vector<Eigen::Vector3d>& nodes,
     const std::vector<std::uint32_t>& boundary_nodes, double h,
@@ -209,7 +225,8 @@ SnapStats snap_boundary_nodes(
     std::span<const geom::SharpEdge> feature_edges = {},
     const RepairInteriorFn& repair_interior = {}, const NodeOffendsFn& node_offends = {},
     bool defer_coupled = false, BoundaryProjectionContext* projection = nullptr,
-    const RelaxNeighborhoodFn& relax_neighborhood = {}, const MirrorFrame* mirror = nullptr);
+    const RelaxNeighborhoodFn& relax_neighborhood = {}, const MirrorFrame* mirror = nullptr,
+    const TetInversionCells* inversion_cells = nullptr);
 
 /// Result of a tangential boundary smoothing pass.
 struct SmoothStats {

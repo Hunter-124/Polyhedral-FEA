@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "geom/features.hpp"
 #include "geom/stl.hpp"
+#include "mesh/cell_validity.hpp"
 #include "mesh/grid_classify.hpp"
 #include "mesh/hybrid_fill.hpp"
 #include "mesh/mirror.hpp"
@@ -16,6 +17,9 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <numeric>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -463,4 +467,86 @@ TEST_CASE("a mirror-symmetric CAD part ships a mirror-symmetric mesh",
             REQUIRE(fraction == 1.0);
         }
     }
+}
+
+// The snap keeps its offender set incrementally when it is told which cells to
+// watch. That must change the cost only: same retreats, same coordinates.
+TEST_CASE("incremental snap offenders give the full rescan's result bit for bit") {
+    // A flattened octahedron: towards its rim the wall is thinner than a cell, so moving
+    // every skin node onto it would crush the cells there and some must retreat.
+    polymesh::geom::TriSurface s;
+    s.vertices = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 0.05}, {0, 0, -0.05}};
+    s.triangles = {{0, 2, 4}, {2, 1, 4}, {1, 3, 4}, {3, 0, 4},
+                   {2, 0, 5}, {1, 2, 5}, {3, 1, 5}, {0, 3, 5}};
+    constexpr int n = 12;
+    constexpr double h = 2.2 / n;
+    const auto id = [](int i, int j, int k) {
+        return static_cast<std::uint32_t>((i * (n + 1) + j) * (n + 1) + k);
+    };
+    std::vector<Eigen::Vector3d> lattice;
+    for (int i = 0; i <= n; ++i)
+        for (int j = 0; j <= n; ++j)
+            for (int k = 0; k <= n; ++k)
+                lattice.emplace_back(-1.07 + h * i, -1.09 + h * j, -1.12 + h * k);
+    constexpr int paths[6][2][3] = {{{1, 0, 0}, {1, 1, 0}}, {{1, 0, 1}, {1, 0, 0}},
+                                    {{1, 1, 0}, {0, 1, 0}}, {{0, 1, 0}, {0, 1, 1}},
+                                    {{0, 0, 1}, {1, 0, 1}}, {{0, 1, 1}, {0, 0, 1}}};
+    std::vector<std::array<std::uint32_t, 4>> tets;
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            for (int k = 0; k < n; ++k) {
+                const Eigen::Vector3d c =
+                    lattice[id(i, j, k)] + Eigen::Vector3d::Constant(h / 2);
+                if (std::abs(c.x()) + std::abs(c.y()) > 1.0 || std::abs(c.z()) > 0.12)
+                    continue;
+                for (const auto& p : paths)
+                    tets.push_back({id(i, j, k), id(i + p[0][0], j + p[0][1], k + p[0][2]),
+                                    id(i + p[1][0], j + p[1][1], k + p[1][2]),
+                                    id(i + 1, j + 1, k + 1)});
+            }
+    const auto volume = [](const std::vector<Eigen::Vector3d>& x,
+                           const std::array<std::uint32_t, 4>& t) {
+        return validity::tet_signed_volume(x[t[0]], x[t[1]], x[t[2]], x[t[3]]);
+    };
+    for (auto& t : tets)
+        if (volume(lattice, t) < 0.0)
+            std::swap(t[1], t[2]);
+    std::map<std::array<std::uint32_t, 3>, int> faces;
+    for (const auto& t : tets)
+        for (int skip = 0; skip < 4; ++skip) {
+            std::array<std::uint32_t, 3> f{};
+            for (int v = 0, at = 0; v < 4; ++v)
+                if (v != skip)
+                    f[at++] = t[v];
+            std::sort(f.begin(), f.end());
+            ++faces[f];
+        }
+    std::set<std::uint32_t> skin;
+    for (const auto& [f, uses] : faces)
+        if (uses == 1)
+            skin.insert(f.begin(), f.end());
+    const std::vector<std::uint32_t> boundary(skin.begin(), skin.end());
+    std::vector<std::size_t> cells(tets.size());
+    std::iota(cells.begin(), cells.end(), std::size_t{0});
+    const double vol_eps = 1e-14 * h * h * h;
+
+    const auto snap = [&](std::vector<Eigen::Vector3d>& x, const TetInversionCells* watch) {
+        return snap_boundary_nodes(
+            s, x, boundary, h,
+            [&](std::set<std::uint32_t>& offenders) {
+                for (const auto& t : tets)
+                    if (!(volume(x, t) > vol_eps))
+                        offenders.insert(t.begin(), t.end());
+            },
+            1.15, 7, {}, {}, {}, false, nullptr, {}, nullptr, watch);
+    };
+    auto rescanned = lattice;
+    auto incremental = lattice;
+    const TetInversionCells watch{tets, cells, vol_eps};
+    const auto a = snap(rescanned, nullptr);
+    const auto b = snap(incremental, &watch);
+    REQUIRE(a.n_unsnapped > 0); // otherwise neither path had anything to decide
+    REQUIRE(a.n_unsnapped == b.n_unsnapped);
+    REQUIRE(a.max_residual == b.max_residual);
+    REQUIRE(rescanned == incremental);
 }

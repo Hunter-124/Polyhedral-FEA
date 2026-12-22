@@ -4,6 +4,12 @@ Short summary of the most recent period. Current status and open work:
 [`STATUS.md`](STATUS.md). Full dated chronology through `85f2b16`:
 [`archive/progress-history.md`](archive/progress-history.md).
 
+## 2026-12
+
+| Date | Change | Evidence |
+|---|---|---|
+| 12-22 | **Graded snap on thin walls 42 % less processor time, bit-identical output.** The retreat ladder in `snap_boundary_nodes` re-scanned every tet for inversions after each one-node trial move, quadratic in the retreating nodes, which is most of a thin wall's boundary. Callers whose collector is a tet volume scan now also pass it as data (`TetInversionCells`), and the ladder keeps the offender set from the cells around the moved node. | Sheet-metal bracket at 2 mm / 0.8 mm: 115.7 s → 67.5 s processor time. Six CAD meshes identical before and after; new test in `test_graded_fill.cpp` compares both paths bit for bit. Full suite on Windows (MSVC): 463 passed, 8 skipped, 4 failed, all four listed in STATUS under red tests; three were re-run on unmodified `69921f6` with identical numbers, the fourth (graded sphere composite) matches its recorded 0.514. |
+
 ## 2026-11
 
 | Date | Change | Evidence |

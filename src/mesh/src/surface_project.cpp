@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "mesh/surface_project.hpp"
+#include "mesh/cell_validity.hpp"
 #include "mesh/fill_progress.hpp"
 #include "mesh/parallel_progress.hpp"
 
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <unordered_map>
@@ -457,7 +459,8 @@ snap_boundary_nodes(const geom::TriSurface& surface, std::vector<Eigen::Vector3d
                     int passes, std::span<const geom::SharpEdge> feature_edges,
                     const RepairInteriorFn& repair_interior, const NodeOffendsFn& node_offends,
                     bool defer_coupled, BoundaryProjectionContext* projection,
-                    const RelaxNeighborhoodFn& relax_neighborhood, const MirrorFrame* mirror) {
+                    const RelaxNeighborhoodFn& relax_neighborhood, const MirrorFrame* mirror,
+                    const TetInversionCells* inversion_cells) {
     SnapStats stats;
     if (boundary_nodes.empty() || !(h > 0.0) || !std::isfinite(h) || !collect_offenders) {
         return stats;
@@ -909,6 +912,107 @@ snap_boundary_nodes(const geom::TriSurface& surface, std::vector<Eigen::Vector3d
                 offenders.clear();
                 collect_offenders(offenders);
             }
+        }
+    } else if (inversion_cells != nullptr) {
+        // The compatibility path below, with its offender set kept
+        // incrementally. Inside that loop only the node being retreated ever
+        // moves, so after each trial only its incident cells can change sign:
+        // re-test those, keep a per-node count of bad incident cells, and the
+        // set of nodes with a non-zero count is exactly what a fresh
+        // `collect_offenders` would return. Every decision below is the
+        // compatibility loop's own, read off that set; the global rescan it
+        // replaces made the loop quadratic in the retreating nodes.
+        const auto& tets = inversion_cells->tets;
+        const auto& cells = inversion_cells->cells;
+        const double vol_eps = inversion_cells->vol_eps;
+        std::vector<std::uint32_t> start(nodes.size() + 1, 0);
+        for (const auto ci : cells) {
+            for (const auto ni : tets[ci]) {
+                ++start[ni + 1];
+            }
+        }
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            start[i + 1] += start[i];
+        }
+        std::vector<std::uint32_t> incident(start.back());
+        {
+            std::vector<std::uint32_t> fill(start.begin(), start.end() - 1);
+            for (std::uint32_t k = 0; k < cells.size(); ++k) {
+                for (const auto ni : tets[cells[k]]) {
+                    incident[fill[ni]++] = k;
+                }
+            }
+        }
+        const auto is_bad = [&](std::uint32_t k) {
+            const auto& n = tets[cells[k]];
+            return !(validity::tet_signed_volume(nodes[n[0]], nodes[n[1]], nodes[n[2]],
+                                                 nodes[n[3]]) > vol_eps);
+        };
+        std::vector<char> bad(cells.size(), 0);
+        std::vector<std::uint32_t> bad_count(nodes.size(), 0);
+        std::set<std::uint32_t> offenders;
+        const auto mark = [&](std::uint32_t k, bool now_bad) {
+            bad[k] = now_bad ? 1 : 0;
+            for (const auto ni : tets[cells[k]]) {
+                if (now_bad) {
+                    if (bad_count[ni]++ == 0) {
+                        offenders.insert(ni);
+                    }
+                } else if (--bad_count[ni] == 0) {
+                    offenders.erase(ni);
+                }
+            }
+        };
+        for (std::uint32_t k = 0; k < cells.size(); ++k) {
+            if (is_bad(k)) {
+                mark(k, true);
+            }
+        }
+        const auto moved_node = [&](std::uint32_t ni) {
+            for (std::uint32_t at = start[ni]; at < start[ni + 1]; ++at) {
+                const auto k = incident[at];
+                const bool now_bad = is_bad(k);
+                if (now_bad != (bad[k] != 0)) {
+                    mark(k, now_bad);
+                }
+            }
+        };
+        while (!original.empty()) {
+            fill_progress_poll(stats.n_unsnapped, stats.n_candidates);
+            std::uint32_t worst = 0xffffffffu;
+            double worst_move = -1.0;
+            for (const auto ni : offenders) {
+                const auto it = moved.find(ni);
+                if (it != moved.end() && it->second > worst_move) {
+                    worst_move = it->second;
+                    worst = ni;
+                }
+            }
+            if (worst == 0xffffffffu) {
+                break;
+            }
+            const auto oit = original.find(worst);
+            const Eigen::Vector3d cur = nodes[worst];
+            const Eigen::Vector3d orig = oit->second;
+            bool fixed = false;
+            static constexpr double kKeep[] = {0.75, 0.5, 0.25};
+            for (const double keep : kKeep) {
+                nodes[worst] = orig + keep * (cur - orig);
+                moved_node(worst);
+                if (bad_count[worst] == 0) {
+                    moved[worst] = (nodes[worst] - orig).norm();
+                    fixed = true;
+                    break;
+                }
+            }
+            if (fixed) {
+                continue;
+            }
+            nodes[worst] = orig;
+            moved_node(worst);
+            original.erase(oit);
+            moved.erase(worst);
+            ++stats.n_unsnapped;
         }
     } else {
         // Compatibility path for fill callers without `node_offends`: a bounded

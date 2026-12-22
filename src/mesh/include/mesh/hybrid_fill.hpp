@@ -44,6 +44,16 @@ struct FillOptions {
     std::function<void(const FillProgress&)> on_progress;
 };
 
+/// How a void carve treats material when it cannot close every tear it made. Normally
+/// it starts over by putting material back, which can bridge a narrow gap. With
+/// `keep_closed` it only does so at the tears that remain, which can cost a small
+/// feature elsewhere: `volume_mesh` tries that for a part the normal way refused.
+struct TearRepair {
+    bool keep_closed = false;
+    bool started_over = false; ///< set when `keep_closed` would have mattered
+};
+inline thread_local TearRepair tear_repair;
+
 /// Refinement stopped before another allocation-heavy wave. The measured
 /// count lets callers with an automatic size budget retry at a coarser h.
 class RefinementLimitError : public ValidityError {

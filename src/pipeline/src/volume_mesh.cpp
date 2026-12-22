@@ -2355,6 +2355,9 @@ volume_mesh(const Model& model, double h, VolumeMesher mesher, int skin_layers,
             std::size_t max_dof, int auto_retry_budget,
             const std::function<void()>& cancel_check, const mesh::SizeFieldFn& size_field,
             const MeshStageSink& on_stage, const mesh::FillOptions& fill_options) {
+    if (!mesh::tear_repair.keep_closed) {
+        mesh::tear_repair.started_over = false;
+    }
     try {
         return volume_mesh_impl(model, h, mesher, skin_layers, feature_refine, refine_seeds,
                                 seed_band, element_tendency, max_elems, max_dof,
@@ -2376,6 +2379,24 @@ volume_mesh(const Model& model, double h, VolumeMesher mesher, int skin_layers,
                                         "(refinement ceiling {}, actual {}) | {}",
                                         h, retry_h, e.limit, e.elements, retry.mesher_note);
         return retry;
+    } catch (const GeometryVolumeLimitError&) {
+        if (mesh::tear_repair.keep_closed || !mesh::tear_repair.started_over) {
+            throw;
+        }
+        struct KeepClosedScope {
+            KeepClosedScope() { mesh::tear_repair.keep_closed = true; }
+            ~KeepClosedScope() { mesh::tear_repair = {}; }
+        } scope;
+        try {
+            return volume_mesh(model, h, mesher, skin_layers, feature_refine, refine_seeds,
+                               seed_band, element_tendency, max_elems, max_dof,
+                               auto_retry_budget, cancel_check, size_field, on_stage,
+                               fill_options);
+        } catch (const GeometryVolumeLimitError&) {
+            // The first refusal is the one that describes the normal fill.
+        } catch (const mesh::ValidityError&) {
+        }
+        throw;
     } catch (const mesh::ValidityError& e) {
         // ONLY this cause is reclassified; every other validity failure
         // propagates unchanged.

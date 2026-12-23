@@ -169,6 +169,14 @@ struct BRepSurfaceSamples {
 [[nodiscard]] std::optional<ProjectResult>
 project_point_on_face(const CadModel& model, std::uint32_t face_id, const Eigen::Vector3d& p);
 
+/// The nearest point of a face's own surface, only when it lies inside the face's outline.
+/// Outside there is no answer, so nothing is spent on the distance to the outline. Exact
+/// for planes, cylinders, cones, spheres and tori; other surfaces go through
+/// `project_point_on_face`, which then also answers for points outside.
+[[nodiscard]] std::optional<ProjectResult> foot_on_face(const CadModel& model,
+                                                        std::uint32_t face_id,
+                                                        const Eigen::Vector3d& p);
+
 /// Project onto one stable nondegenerate CadEdge::id.
 [[nodiscard]] std::optional<ProjectResult>
 project_point_on_edge(const CadModel& model, std::uint32_t edge_id, const Eigen::Vector3d& p);

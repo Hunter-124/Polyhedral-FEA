@@ -69,6 +69,7 @@ add_executable(polymesh_tests
     test_cvt_poly_mesher.cpp
     test_mesh_conformity.cpp
     test_curved_mesh_quality.cpp
+    test_conforming_fill.cpp
     test_pyramid.cpp
     test_transition_fill.cpp
     test_mixed_fill.cpp

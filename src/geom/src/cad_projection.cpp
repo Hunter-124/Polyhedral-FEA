@@ -18,7 +18,9 @@
 #include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
+#include <BRepTopAdaptor_FClass2d.hxx>
 #include <Bnd_Box.hxx>
+#include <ElSLib.hxx>
 #include <Extrema_ExtPS.hxx>
 #include <Geom2d_Curve.hxx>
 #include <GeomAPI_ProjectPointOnSurf.hxx>
@@ -572,6 +574,7 @@ struct BrepFaceIndex {
 
     Eigen::Vector3d origin = Eigen::Vector3d::Zero();
     Eigen::Vector3d cell = Eigen::Vector3d::Ones();
+    mutable std::vector<std::unique_ptr<BRepTopAdaptor_FClass2d>> outlines;
     int nx = 1, ny = 1, nz = 1;
     double min_cell = 1.0;
     std::vector<std::vector<std::uint32_t>> bins;
@@ -638,6 +641,8 @@ struct BrepFaceIndex {
         face_shapes.resize(nf);
         projectors.resize(nf);
         seen.assign(nf, 0);
+        outlines.clear();
+        outlines.resize(nf);
 
         constexpr double kInf = std::numeric_limits<double>::infinity();
         Eigen::Vector3d gmin = Eigen::Vector3d::Constant(kInf);
@@ -738,6 +743,61 @@ struct BrepFaceIndex {
             slot = std::make_unique<EdgeProbe>(edge);
         }
         return slot.get();
+    }
+
+    /// See `foot_on_face`. False in `known` when the surface has no closed form.
+    std::optional<ProjectResult> foot(std::size_t f, const gp_Pnt& p, bool& known) const {
+        known = true;
+        const BRepAdaptor_Surface& surface = *adaptors[f];
+        double u = 0.0, v = 0.0;
+        switch (surface.GetType()) {
+        case GeomAbs_Plane:
+            ElSLib::Parameters(surface.Plane(), p, u, v);
+            break;
+        case GeomAbs_Cylinder:
+            ElSLib::Parameters(surface.Cylinder(), p, u, v);
+            break;
+        case GeomAbs_Cone:
+            ElSLib::Parameters(surface.Cone(), p, u, v);
+            break;
+        case GeomAbs_Sphere:
+            ElSLib::Parameters(surface.Sphere(), p, u, v);
+            break;
+        case GeomAbs_Torus:
+            ElSLib::Parameters(surface.Torus(), p, u, v);
+            break;
+        default:
+            known = false;
+            return std::nullopt;
+        }
+        auto& outline = outlines[f];
+        if (!outline) {
+            outline =
+                std::make_unique<BRepTopAdaptor_FClass2d>(faces[f], Precision::PConfusion());
+        }
+        if (outline->Perform(gp_Pnt2d(u, v), Standard_True) != TopAbs_IN) {
+            return std::nullopt;
+        }
+        gp_Pnt at;
+        gp_Vec du, dv;
+        surface.D1(u, v, at, du, dv);
+        gp_Vec n = du.Crossed(dv);
+        if (n.SquareMagnitude() <= 1e-24 * du.SquareMagnitude() * dv.SquareMagnitude() ||
+            n.SquareMagnitude() == 0.0) {
+            return std::nullopt; // the tip of a cone or the pole of a sphere
+        }
+        n.Normalize();
+        if (faces[f].Orientation() == TopAbs_REVERSED) {
+            n.Reverse();
+        }
+        ProjectResult r;
+        r.point = Eigen::Vector3d(at.X(), at.Y(), at.Z());
+        r.normal = Eigen::Vector3d(n.X(), n.Y(), n.Z());
+        r.support_kind = CadSupportKind::kFace;
+        r.support_id = static_cast<std::uint32_t>(f);
+        r.face_id = static_cast<std::uint32_t>(f);
+        r.distance = at.Distance(p);
+        return r;
     }
 
     /// Vertex and edge maps of `shape` in TopExp::MapShapes order, as
@@ -1131,6 +1191,21 @@ std::optional<ProjectResult> project_point_on_surface(const CadModel& model,
     return make_project_result(p, best_pt, best_dist, best_n, kind, id, best_face);
 }
 
+std::optional<ProjectResult> foot_on_face(const CadModel& model, std::uint32_t face_id,
+                                          const Eigen::Vector3d& p) {
+    if (model.empty() || model.shape_handle() == nullptr) {
+        return std::nullopt;
+    }
+    const auto* shape = static_cast<const TopoDS_Shape*>(model.shape_handle());
+    const BrepFaceIndex& index = face_index_for(model, *shape);
+    if (face_id >= index.faces.size()) {
+        return std::nullopt;
+    }
+    bool known = false;
+    const auto foot = index.foot(face_id, gp_Pnt(p.x(), p.y(), p.z()), known);
+    return known ? foot : project_point_on_face(model, face_id, p);
+}
+
 std::optional<ProjectResult>
 project_point_on_face(const CadModel& model, std::uint32_t face_id, const Eigen::Vector3d& p) {
     if (model.empty() || model.shape_handle() == nullptr) {
@@ -1220,6 +1295,11 @@ std::optional<ProjectResult> project_point_on_surface(const CadModel& /*model*/,
 std::optional<ProjectResult> project_point_on_face(const CadModel& /*model*/,
                                                    std::uint32_t /*face_id*/,
                                                    const Eigen::Vector3d& /*p*/) {
+    return std::nullopt;
+}
+
+std::optional<ProjectResult> foot_on_face(const CadModel& /*model*/, std::uint32_t /*face_id*/,
+                                          const Eigen::Vector3d& /*p*/) {
     return std::nullopt;
 }
 

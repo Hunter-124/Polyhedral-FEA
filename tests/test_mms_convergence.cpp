@@ -93,3 +93,28 @@ TEST_CASE("MMS exact-representation sanity: quadratic field solved exactly by p=
         CHECK(error < 1e-9 * scale);
     }
 }
+
+// The same reference samples serve different cells and body-force callbacks.
+// Test the exact virtual work of b = (c x^3,0,0) against u = (x,0,0).
+TEST_CASE("MMS cubic body load preserves work after rescaling the mesh") {
+    for (const auto type :
+         {ElementType::kTet4, ElementType::kHex8, ElementType::kTet10, ElementType::kHex20}) {
+        for (const double length : {1.0, 2.0}) {
+            auto mesh = make_mesh(type, 2);
+            for (auto& p : mesh.nodes) {
+                p.x() *= length;
+            }
+            const double c = length == 1.0 ? 1.0 : -3.0;
+            const auto loads = assemble_body_load(mesh, [c](const Eigen::Vector3d& p) {
+                return Eigen::Vector3d(c * p.x() * p.x() * p.x(), 0.0, 0.0);
+            });
+            double work = 0.0;
+            for (std::size_t i = 0; i < mesh.nodes.size(); ++i) {
+                work += mesh.nodes[i].x() * loads[3 * static_cast<Eigen::Index>(i)];
+            }
+            const double exact = c * std::pow(length, 5) / 5.0;
+            CAPTURE(type, length, work);
+            CHECK(std::abs(work / exact - 1.0) < 1e-12);
+        }
+    }
+}

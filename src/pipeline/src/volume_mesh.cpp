@@ -14,6 +14,7 @@
 #include "geom/features.hpp"
 #include "geom/indicators.hpp"
 #include "geom/step.hpp"
+#include "mesh/conforming_fill.hpp"
 #include "mesh/cell_validity.hpp"
 #include "mesh/cvt_export.hpp"
 #include "mesh/cvt_lloyd.hpp"
@@ -1200,59 +1201,87 @@ static VolumeMeshOutput volume_mesh_impl(
         if (band <= 0.0 && !seeds.empty()) {
             band = 1.6 * graded_h;
         }
-        auto graded = mesh::graded_tet_fill_surface(
-            model.surface, model.bbox_min, model.bbox_max, graded_h, std::max(1, skin_layers),
-            edges, feature_band, seeds, band, turn_deg, fit, graded_field, mirror, max_elems,
-            fill_options);
-        fill_h = graded.h_fine;
-        out.size_floor = graded.h_coarse > graded_h * 1.001 ? graded.h_coarse : 0.0;
-        out.mesh.nodes = std::move(graded.mesh.nodes);
-        out.mesh.elements.reserve(graded.mesh.tets.size());
-        for (const auto& tet : graded.mesh.tets) {
-            out.mesh.elements.push_back(
-                fea::NodalElement{fea::ElementType::kTet4, {tet[0], tet[1], tet[2], tet[3]}});
+        // First choice: the fill that starts from the CAD vertices and edges, so none is cut
+        // off at any size. The lattice fill stays for the parts it refuses.
+        if (!model.cad || !cad_topology || cad_topology->empty() || !mesh::geogram_available()) {
+            out.conforming_refused = "the part has no CAD topology to start from";
+        } else {
+            auto fill = mesh::conforming_tet_fill(*model.cad, *cad_topology, model.surface, h,
+                                                  graded_field, max_elems, fill_options);
+            out.conforming = fill.ok;
+            out.conforming_refused = fill.refused;
+            if (fill.ok) {
+                fill_h = h;
+                out.mesh.nodes = std::move(fill.nodes);
+                out.mesh.elements.reserve(fill.tets.size());
+                for (const auto& tet : fill.tets) {
+                    out.mesh.elements.push_back(fea::NodalElement{
+                        fea::ElementType::kTet4, {tet[0], tet[1], tet[2], tet[3]}});
+                }
+                out.boundary_quads = fea::extract_boundary_faces(out.mesh);
+                out.mesher_note = std::format(
+                    "conforming tet fill: {} tets, h={:.4g} m, smallest size {:.4g} m, "
+                    "{} rounds, {} places refined, minQ={:.3f}",
+                    out.mesh.elements.size(), h, fill.h_min, fill.rounds, fill.refined_places,
+                    fill.q_min);
+            }
         }
-        // Prefer true exterior faces after LEB (includes mid-edge free-surface nodes).
-        out.boundary_quads = fea::extract_boundary_faces(out.mesh);
-        if (out.boundary_quads.empty()) {
-            out.boundary_quads = std::move(graded.mesh.boundary_quads);
-        }
-        std::vector<std::uint32_t> bnodes;
-        for (const auto& q : out.boundary_quads) {
-            bnodes.insert(bnodes.end(), q.begin(), q.end());
-        }
-        std::sort(bnodes.begin(), bnodes.end());
-        bnodes.erase(std::unique(bnodes.begin(), bnodes.end()), bnodes.end());
-        const auto conf = mesh::surface_conformity(model.surface, out.mesh.nodes, bnodes);
-        const char* budget_note =
-            (graded.h_fine > (graded_h / static_cast<double>(graded.subdivision)) * 1.05)
-                ? ", h raised to cell budget"
-                : "";
-        out.mesher_note = std::format(
-            "graded tet v6 (multi-level LEB geo + cap collapse/void carve): {} tets ({} bulk, "
-            "{} refined L1/L2, "
-            "{} feature, {} seed), h_bulk={:.4g}/h_L2~{:.4g} m (L0/L1/L2), "
-            "snap max|d|={:.3g} m mean|d|={:.3g} m"
-            "{}{}{}",
-            out.mesh.elements.size(), graded.n_coarse_cells, graded.n_fine_cells,
-            graded.n_feature_cells, graded.n_seed_cells, graded.h_coarse, graded.h_fine,
-            conf.max_distance, conf.mean_distance, budget_note,
-            turn_deg > 0.0 ? std::format(", curv_turn≤{:.0f}°/cell", turn_deg) : std::string{},
-            n_thin_seeds > 0 ? std::format(", thin_seeds={}", n_thin_seeds) : std::string{});
-        if (graded_field) {
-            out.mesher_note += std::format(
-                " | size_field h_min={:.4g} h_max={:.4g} m, levels L0={} L1={} L2={}{}",
-                graded.field_h_min, graded.field_h_max, graded.n_level0_cells,
-                graded.n_level1_cells, graded.n_level2_cells,
-                graded.n_field_budget_clamped > 0
-                    ? std::format(", {} cells clamped at budget floor",
-                                  graded.n_field_budget_clamped)
-                    : std::string{});
-        }
-        if (graded.classification_refinement_levels > 0) {
-            out.mesher_note += std::format(" | feature-aware classify L{} volume_err={:.4g}",
-                                           graded.classification_refinement_levels,
-                                           graded.classification_volume_error);
+        if (!out.conforming) {
+            auto graded = mesh::graded_tet_fill_surface(
+                model.surface, model.bbox_min, model.bbox_max, graded_h, std::max(1, skin_layers),
+                edges, feature_band, seeds, band, turn_deg, fit, graded_field, mirror, max_elems,
+                fill_options);
+            fill_h = graded.h_fine;
+            out.size_floor = graded.h_coarse > graded_h * 1.001 ? graded.h_coarse : 0.0;
+            out.mesh.nodes = std::move(graded.mesh.nodes);
+            out.mesh.elements.reserve(graded.mesh.tets.size());
+            for (const auto& tet : graded.mesh.tets) {
+                out.mesh.elements.push_back(
+                    fea::NodalElement{fea::ElementType::kTet4, {tet[0], tet[1], tet[2], tet[3]}});
+            }
+            // Prefer true exterior faces after LEB (includes mid-edge free-surface nodes).
+            out.boundary_quads = fea::extract_boundary_faces(out.mesh);
+            if (out.boundary_quads.empty()) {
+                out.boundary_quads = std::move(graded.mesh.boundary_quads);
+            }
+            std::vector<std::uint32_t> bnodes;
+            for (const auto& q : out.boundary_quads) {
+                bnodes.insert(bnodes.end(), q.begin(), q.end());
+            }
+            std::sort(bnodes.begin(), bnodes.end());
+            bnodes.erase(std::unique(bnodes.begin(), bnodes.end()), bnodes.end());
+            const auto conf = mesh::surface_conformity(model.surface, out.mesh.nodes, bnodes);
+            const char* budget_note =
+                (graded.h_fine > (graded_h / static_cast<double>(graded.subdivision)) * 1.05)
+                    ? ", h raised to cell budget"
+                    : "";
+            out.mesher_note = std::format(
+                "graded tet v6 (multi-level LEB geo + cap collapse/void carve): {} tets ({} bulk, "
+                "{} refined L1/L2, "
+                "{} feature, {} seed), h_bulk={:.4g}/h_L2~{:.4g} m (L0/L1/L2), "
+                "snap max|d|={:.3g} m mean|d|={:.3g} m"
+                "{}{}{}",
+                out.mesh.elements.size(), graded.n_coarse_cells, graded.n_fine_cells,
+                graded.n_feature_cells, graded.n_seed_cells, graded.h_coarse, graded.h_fine,
+                conf.max_distance, conf.mean_distance, budget_note,
+                turn_deg > 0.0 ? std::format(", curv_turn≤{:.0f}°/cell", turn_deg) : std::string{},
+                n_thin_seeds > 0 ? std::format(", thin_seeds={}", n_thin_seeds) : std::string{});
+            if (graded_field) {
+                out.mesher_note += std::format(
+                    " | size_field h_min={:.4g} h_max={:.4g} m, levels L0={} L1={} L2={}{}",
+                    graded.field_h_min, graded.field_h_max, graded.n_level0_cells,
+                    graded.n_level1_cells, graded.n_level2_cells,
+                    graded.n_field_budget_clamped > 0
+                        ? std::format(", {} cells clamped at budget floor",
+                                      graded.n_field_budget_clamped)
+                        : std::string{});
+            }
+            if (graded.classification_refinement_levels > 0) {
+                out.mesher_note += std::format(" | feature-aware classify L{} volume_err={:.4g}",
+                                               graded.classification_refinement_levels,
+                                               graded.classification_volume_error);
+            }
+            out.mesher_note += " | conforming fill refused: " + out.conforming_refused;
         }
         out.mesher_note += mirror_note();
     } else if (mesher == VolumeMesher::kOctahedral) {
@@ -2052,7 +2081,7 @@ static VolumeMeshOutput volume_mesh_impl(
     // lattice skin; the mesh ships the true element exterior extracted just
     // above. Conform THAT set, so a node exposed by a late peel/split is not
     // shipped at its raw lattice site.
-    if (projection != nullptr) {
+    if (projection != nullptr && !out.conforming) {
         const auto ext = detail::conform_true_exterior(
             out.mesh, out.boundary_quads, projection, fit, fill_h > 0.0 ? fill_h : h,
             mesh::validity::kCellShapeFloor, mirror);

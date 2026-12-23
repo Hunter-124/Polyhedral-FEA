@@ -573,6 +573,10 @@ struct VolumeMeshOutput {
     // triangle (used to map picked regions to constraint/load node sets).
     std::map<std::uint32_t, int> boundary_node_region;
     std::string mesher_note;
+    /// Graded tet only: the mesh holds every CAD vertex and edge (conforming fill).
+    bool conforming = false;
+    /// Graded tet only: why the lattice fill was used instead; empty when it was not.
+    std::string conforming_refused;
     /// Effective linear edge scale used by exact curved-boundary projection.
     double geometry_h = 0.0;
     /// Background lattice floor actually imposed by the allocation budget.

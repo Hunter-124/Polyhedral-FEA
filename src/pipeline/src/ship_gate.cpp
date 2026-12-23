@@ -540,6 +540,34 @@ ExteriorConformStats conform_true_exterior(
         const double start =
             same_position(mesh.nodes[ni], entry_at[k]) ? entry_free[k] : free_distance(ni);
         if (start <= eps) {
+            // A reflected CAD face can coincide geometrically while its trimmed
+            // seam differs by many ulps from the canonical seam. Close that tiny
+            // gap on the actual support without triggering a relaxation march.
+            if (start == 0.0 || !mirror || !fit || !fit->cad) {
+                continue;
+            }
+            const auto saved = mesh.nodes[ni];
+            const double noise =
+                32.0 * std::numeric_limits<double>::epsilon() * std::max(h, saved.norm());
+            if (start <= noise) {
+                continue;
+            }
+            const auto hit = geom::project_point_on_surface(*fit->cad, saved);
+            if (!hit) {
+                continue;
+            }
+            const auto candidate = mirror->clamp_to_planes(hit->point, saved);
+            // Opposite copies together must stay within the reflection tolerance.
+            if ((candidate - saved).norm() > std::min(eps, 0.5 * mirror->plane_tolerance)) {
+                continue;
+            }
+            const auto check = geom::project_point_on_surface(*fit->cad, candidate);
+            if (check && check->distance < start) {
+                mesh.nodes[ni] = candidate;
+                if (!star_ok(ni)) {
+                    mesh.nodes[ni] = saved;
+                }
+            }
             continue;
         }
         ++stats.n_candidates;

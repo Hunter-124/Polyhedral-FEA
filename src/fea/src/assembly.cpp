@@ -25,6 +25,62 @@
 namespace polymesh::fea {
 namespace {
 
+// Shape functions on the reference element are independent of mesh geometry,
+// material and load. Share immutable samples across cells and OpenMP workers.
+// Jacobians and body forces still have to be evaluated on each physical cell.
+struct ReferenceSample {
+    ShapeEval shape;
+    double weight;
+};
+
+using Samples = std::vector<ReferenceSample>;
+
+Samples sample_rule(ElementType type, const std::vector<QuadraturePoint>& rule) {
+    Samples samples;
+    samples.reserve(rule.size());
+    for (const auto& qp : rule) {
+        samples.push_back({eval_shape(type, qp.xi), qp.weight});
+    }
+    return samples;
+}
+
+template <ElementType Type> const Samples& samples_for(bool body_load) {
+    // Elevated integration for body forces such as manufactured solutions.
+    if constexpr (Type == ElementType::kTet4 || Type == ElementType::kTet10) {
+        if (body_load) {
+            static const auto load = sample_rule(Type, tet_rule(4));
+            return load;
+        }
+    } else if constexpr (Type == ElementType::kHex8 || Type == ElementType::kHex20) {
+        if (body_load) {
+            static const auto load = sample_rule(Type, hex_rule(4));
+            return load;
+        }
+    }
+    static const auto stiffness = sample_rule(Type, default_rule(Type));
+    return stiffness;
+}
+
+const Samples& reference_samples(ElementType type, bool body_load) {
+    switch (type) {
+    case ElementType::kTet4:
+        return samples_for<ElementType::kTet4>(body_load);
+    case ElementType::kTet10:
+        return samples_for<ElementType::kTet10>(body_load);
+    case ElementType::kHex8:
+        return samples_for<ElementType::kHex8>(body_load);
+    case ElementType::kHex20:
+        return samples_for<ElementType::kHex20>(body_load);
+    case ElementType::kPrism6:
+        return samples_for<ElementType::kPrism6>(body_load);
+    case ElementType::kPyramid5:
+        return samples_for<ElementType::kPyramid5>(body_load);
+    case ElementType::kPolyVem:
+        break;
+    }
+    throw FeaError("reference_samples: expected an isoparametric element");
+}
+
 /// Node coordinates of one element as an n x 3 matrix.
 Eigen::Matrix<double, Eigen::Dynamic, 3> element_coords(const NodalMesh& mesh,
                                                         const NodalElement& element) {
@@ -94,8 +150,7 @@ Eigen::MatrixXd element_stiffness(const NodalMesh& mesh, const NodalElement& ele
     const auto d = material.d_matrix();
     const Eigen::Index ndof = 3 * x.rows();
     Eigen::MatrixXd k = Eigen::MatrixXd::Zero(ndof, ndof);
-    for (const auto& qp : default_rule(element.type)) {
-        const auto shape = eval_shape(element.type, qp.xi);
+    for (const auto& [shape, weight] : reference_samples(element.type, false)) {
         // Jacobian J(r,c) = d x_c / d xi_r.
         const Eigen::Matrix3d jac = shape.dn.transpose() * x;
         const double det = jac.determinant();
@@ -109,7 +164,7 @@ Eigen::MatrixXd element_stiffness(const NodalMesh& mesh, const NodalElement& ele
         const Eigen::Matrix3d jac_inv = jac.inverse();
         const Eigen::Matrix<double, Eigen::Dynamic, 3> dndx = shape.dn * jac_inv.transpose();
         const auto b = detail::strain_displacement(dndx);
-        k.noalias() += b.transpose() * d * b * (det * qp.weight);
+        k.noalias() += b.transpose() * d * b * (det * weight);
     }
     return k;
 }
@@ -324,20 +379,7 @@ Eigen::VectorXd assemble_body_load(const NodalMesh& mesh, const BodyForce& body_
             continue;
         }
         const auto x = element_coords(mesh, element);
-        // Elevated rule: body-force fields (e.g. manufactured solutions) are
-        // often higher-degree than the stiffness integrand, and consistent
-        // loads must not become the accuracy bottleneck.
-        std::vector<QuadraturePoint> rule;
-        if (element.type == ElementType::kTet4 || element.type == ElementType::kTet10) {
-            rule = tet_rule(4);
-        } else if (element.type == ElementType::kPrism6 ||
-                   element.type == ElementType::kPyramid5) {
-            rule = default_rule(element.type);
-        } else {
-            rule = hex_rule(4);
-        }
-        for (const auto& qp : rule) {
-            const auto shape = eval_shape(element.type, qp.xi);
+        for (const auto& [shape, weight] : reference_samples(element.type, true)) {
             const Eigen::Matrix3d jac = shape.dn.transpose() * x;
             const double det = jac.determinant();
             if (det <= 0.0) {
@@ -347,7 +389,7 @@ Eigen::VectorXd assemble_body_load(const NodalMesh& mesh, const BodyForce& body_
             const Eigen::Vector3d b = body_force(point);
             for (std::size_t a = 0; a < element.nodes.size(); ++a) {
                 f.segment<3>(3 * static_cast<Eigen::Index>(element.nodes[a])) +=
-                    shape.n[static_cast<Eigen::Index>(a)] * b * (det * qp.weight);
+                    shape.n[static_cast<Eigen::Index>(a)] * b * (det * weight);
             }
         }
     }

@@ -2379,8 +2379,12 @@ volume_mesh(const Model& model, double h, VolumeMesher mesher, int skin_layers,
                                         "(refinement ceiling {}, actual {}) | {}",
                                         h, retry_h, e.limit, e.elements, retry.mesher_note);
         return retry;
-    } catch (const GeometryVolumeLimitError&) {
-        if (mesh::tear_repair.keep_closed || !mesh::tear_repair.started_over) {
+    } catch (const GeometryVolumeLimitError& e) {
+        // Only for a filled gap, which shows in the volume. A refusal over one small
+        // feature stands: the retry opened both ends of a 0.8 mm bore at h = 3 and left
+        // its middle solid, which the feature check cannot see.
+        if (mesh::tear_repair.keep_closed || !mesh::tear_repair.started_over ||
+            !(e.assessment.relative_error > kGeometryVolumeHardLimit)) {
             throw;
         }
         struct KeepClosedScope {

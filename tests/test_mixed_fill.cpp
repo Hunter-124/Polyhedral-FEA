@@ -315,6 +315,35 @@ TEST_CASE("a narrow fold gap stays open when a void carve cannot close every tea
     CHECK(bridging == 0);
 }
 
+TEST_CASE("a bore too small for the grid is refused, not left half open",
+          "[cad][mesh][geometry-completeness]") {
+    if (!polymesh::geom::occ_enabled()) {
+        SKIP("OpenCASCADE disabled");
+    }
+    // A 0.8 bore along z through a 6 x 5 x 4 block. Keeping narrow gaps open cleared its
+    // two ends and left the middle solid, which passed the feature check.
+    const auto model = pipeline::Model::load("tests/fixtures/parts/small_bore_block.step");
+    for (const double h : {3.0, 2.5, 2.1, 1.8, 1.6, 1.5}) {
+        CAPTURE(h);
+        std::size_t inside = 0;
+        try {
+            const auto filled = pipeline::volume_mesh(
+                model, h, pipeline::VolumeMesher::kGradedTet,
+                /*skin_layers=*/2, /*feature_refine=*/true);
+            for (const auto& element : filled.mesh.elements) {
+                Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+                for (const auto n : element.nodes) {
+                    centroid += filled.mesh.nodes[n];
+                }
+                centroid /= static_cast<double>(element.nodes.size());
+                inside += std::hypot(centroid.x(), centroid.y()) < 0.25;
+            }
+        } catch (const pipeline::GeometryVolumeLimitError&) {
+        }
+        CHECK(inside == 0);
+    }
+}
+
 TEST_CASE("box-hole bore survives the coarse-grid parity ladder",
           "[cad][hybrid][geometry-completeness]") {
     constexpr char kBoxHole[] = "bench/geometries/corpus/primitives/box_hole_s0.step";

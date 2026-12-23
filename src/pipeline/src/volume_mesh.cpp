@@ -31,6 +31,7 @@
 #include "mesh/poly_mesh.hpp"
 #include "mesh/prism_fill.hpp"
 #include "mesh/quality.hpp"
+#include "mesh/sharp_edges.hpp"
 #include "mesh/surface_project.hpp"
 #include "mesh/tet_fill.hpp"
 #include "mesh/transition_fill.hpp"
@@ -2069,6 +2070,30 @@ static VolumeMeshOutput volume_mesh_impl(
                 ext.edge_pass_ms, ext.n_edge_chains, ext.n_pin_rejected,
                 ext.reverted ? " REVERTED" : "");
         }
+    }
+
+    // Moving nodes onto a CAD edge does not join them, so the lattice still cuts across the
+    // edges of slanted walls. Last of the shape passes: nothing after it moves the skin.
+    if (mesher == VolumeMesher::kGradedTet && fit != nullptr && fit->can_pin()) {
+        std::vector<std::array<std::uint32_t, 4>> tets;
+        tets.reserve(out.mesh.elements.size());
+        for (const auto& element : out.mesh.elements) {
+            tets.push_back({element.nodes[0], element.nodes[1], element.nodes[2],
+                            element.nodes[3]});
+        }
+        const auto edges = mesh::hold_sharp_edges(*fit->cad, *fit->topo, out.mesh.nodes, tets,
+                                                  h, projection->provenance);
+        out.mesh.elements.clear();
+        for (const auto& tet : tets) {
+            out.mesh.elements.push_back(
+                fea::NodalElement{fea::ElementType::kTet4, {tet[0], tet[1], tet[2], tet[3]}});
+        }
+        out.boundary_quads = fea::extract_boundary_faces(out.mesh);
+        out.mesher_note += std::format(
+            " | sharp_edges corners={} moved={} split={} swapped={} corners_left={} "
+            "length_left={:.3g} m minQ={:.3f}{}",
+            edges.corners, edges.moved, edges.split, edges.swapped, edges.corners_left,
+            edges.length_left, edges.q_min, edges.reverted ? " REVERTED" : "");
     }
 
     // Ship gate (ADR-0035): the cells that leave this function are measured

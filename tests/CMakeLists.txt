@@ -87,6 +87,7 @@ add_executable(polymesh_tests
     test_load_area_gate.cpp
     test_run_artifacts.cpp
     test_surface_render.cpp
+    test_sharp_edges.cpp
 
     support/structured_mesh.cpp
     support/mms.cpp

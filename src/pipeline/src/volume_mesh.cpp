@@ -2082,7 +2082,7 @@ static VolumeMeshOutput volume_mesh_impl(
                             element.nodes[3]});
         }
         const auto edges = mesh::hold_sharp_edges(*fit->cad, *fit->topo, out.mesh.nodes, tets,
-                                                  h, projection->provenance);
+                                                  h, mirror, projection->provenance);
         out.mesh.elements.clear();
         for (const auto& tet : tets) {
             out.mesh.elements.push_back(

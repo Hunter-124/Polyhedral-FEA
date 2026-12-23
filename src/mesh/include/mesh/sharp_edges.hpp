@@ -14,6 +14,7 @@
 
 #include "geom/cad_model.hpp"
 #include "geom/cad_topology.hpp"
+#include "mesh/mirror.hpp"
 #include "mesh/surface_project.hpp"
 
 #include <Eigen/Core>
@@ -37,10 +38,12 @@ struct SharpEdgeReport {
 };
 
 /// `tets` is a conforming tetrahedral mesh of `cad`; every length is in metres and `h` is
-/// the bulk element size. `owners`, when given, gets the CAD entity of the nodes it placed.
+/// the bulk element size. A mesh that is symmetric about the planes of `mirror` stays so.
+/// `owners`, when given, gets the CAD entity of the nodes it placed.
 SharpEdgeReport hold_sharp_edges(const geom::CadModel& cad, const geom::CadTopology& topo,
                                  std::vector<Eigen::Vector3d>& nodes,
                                  std::vector<std::array<std::uint32_t, 4>>& tets, double h,
+                                 const MirrorFrame* mirror = nullptr,
                                  std::vector<BoundarySupport>* owners = nullptr);
 
 } // namespace polymesh::mesh

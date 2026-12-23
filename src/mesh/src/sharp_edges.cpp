@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
-#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -35,7 +34,10 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 
 constexpr double kGoal = 0.12;   // cells below this shape quality get their nodes moved
-constexpr double kAccept = 0.03; // no change may leave a cell below this
+// No change may leave a cell below this, unless it was there before. The scaled Jacobian of
+// a cell is never below its shape quality, and hosts repair cells under 0.034 by merging
+// nodes, which would undo an edge again.
+constexpr double kAccept = 0.035;
 constexpr double kPlenty = 0.20; // shape above this does not make a change better
 
 enum class On : std::uint8_t { kInside, kCorner, kCurve, kFace };
@@ -46,12 +48,33 @@ struct Place {
     std::vector<std::uint32_t> patches; // sorted; the faces it lies on, joined over smooth edges
 };
 
+// A sharp CAD edge from corner to corner: one BRep edge, or several that run on smoothly.
 struct Curve {
-    std::vector<double> at; // arc length at every sample
+    std::vector<Vec> pts;               // samples
+    std::vector<double> at;             // arc length at every sample
+    std::vector<std::uint32_t> edge_of; // the CAD edge of every segment
     Eigen::AlignedBox3d box;
     std::vector<std::uint32_t> patches;
-    bool sharp = false;
-    bool closed = false;
+    std::uint32_t v0 = kNone, v1 = kNone; // corners at its ends
+    bool closed = false;                  // a ring without a corner
+    bool straight = false;
+};
+
+struct Plane {
+    Vec at = Vec::Zero(), normal = Vec::Zero(); // no normal: not a plane
+};
+
+// One change of the mesh. It is made on every mirror image of its nodes at once.
+struct Step {
+    enum Kind : std::uint8_t { kMove, kSplitEdge, kSplitFace, kSwap };
+    Kind kind = kMove;
+    std::array<std::uint32_t, 4> n{kNone, kNone, kNone, kNone};
+    Vec p = Vec::Zero();
+    Place place{};
+};
+struct Way {
+    double cost = 0.0; // against the shape quality
+    Step step{};
 };
 
 bool meet(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b) {
@@ -68,22 +91,28 @@ void sort_unique(std::vector<std::uint32_t>& v) {
 class Holder {
   public:
     Holder(const geom::CadModel& cad, const geom::CadTopology& topo, std::vector<Vec>& nodes,
-           std::vector<Tet>& tets, double h)
-        : cad_(cad), topo_(topo), x_(nodes), t_(tets), h_(h), eps_(1e-6 * h) {}
+           std::vector<Tet>& tets, double h, const MirrorFrame* mirror)
+        : cad_(cad), topo_(topo), x_(nodes), t_(tets), h_(h), eps_(1e-6 * h), mirror_(mirror) {
+    }
 
     SharpEdgeReport run() {
         read_topology();
-        if (sharp_.empty()) {
+        if (curves_.empty()) {
             return report_;
         }
         read_mesh();
+        read_images();
         fill_progress_phase("sharp_edges_corners");
+        land();
         place_corners();
-        fill_progress_phase("sharp_edges_cuts");
-        replace_cuts();
-        fill_progress_phase("sharp_edges_gaps");
-        close_gaps();
-        replace_cuts();
+        for (int round = 0; round < 3; ++round) {
+            fill_progress_phase("sharp_edges_cuts");
+            replace_cuts();
+            fill_progress_phase("sharp_edges_gaps");
+            if (!close_gaps()) {
+                break;
+            }
+        }
         fill_progress_phase("sharp_edges_quality");
         settle();
         measure();
@@ -97,7 +126,18 @@ class Holder {
         return report_;
     }
 
-    [[nodiscard]] const std::vector<Place>& places() const { return at_; }
+    /// The CAD entity of a node it holds on a corner or a sharp edge.
+    [[nodiscard]] std::optional<BoundarySupport> owner(std::uint32_t n) const {
+        if (n >= at_.size() || (at_[n].on != On::kCorner && at_[n].on != On::kCurve)) {
+            return std::nullopt;
+        }
+        if (at_[n].on == On::kCorner) {
+            return BoundarySupport{BoundarySupportKind::kCadVertex, at_[n].id};
+        }
+        const Curve& c = curves_[at_[n].id];
+        return BoundarySupport{BoundarySupportKind::kCadEdge,
+                               c.edge_of[on_samples(at_[n].id, x_[n]).segment]};
+    }
 
   private:
     // ---- the part ------------------------------------------------------------------
@@ -118,70 +158,219 @@ class Holder {
                 }
             }
         }
-        curves_.resize(topo_.edges.size());
+        std::vector<std::vector<std::uint32_t>> sides(topo_.edges.size());
+        std::vector<char> sharp(topo_.edges.size(), 0);
         for (std::size_t e = 0; e < topo_.edges.size(); ++e) {
-            Curve& c = curves_[e];
             const auto& edge = topo_.edges[e];
-            c.sharp = edge.feature == geom::CadEdgeFeature::kSharp && edge.samples.size() > 1 &&
-                      edge.length > 0.0;
-            c.closed = edge.v0 == edge.v1;
-            if (!c.sharp) {
-                for (const auto f : faces_of[e]) {
-                    root[find(f)] = find(faces_of[e].front());
-                }
+            if (edge.feature == geom::CadEdgeFeature::kSharp && edge.samples.size() > 1 &&
+                edge.length > 0.0) {
+                sharp[e] = 1;
                 continue;
             }
-            c.at.push_back(0.0);
-            c.box.extend(edge.samples.front());
-            for (std::size_t i = 1; i < edge.samples.size(); ++i) {
-                c.at.push_back(c.at.back() + (edge.samples[i] - edge.samples[i - 1]).norm());
-                c.box.extend(edge.samples[i]);
+            for (const auto f : faces_of[e]) {
+                root[find(f)] = find(faces_of[e].front());
             }
-            sharp_.push_back(static_cast<std::uint32_t>(e));
         }
         patch_of_.resize(topo_.faces.size());
+        planes_.resize(topo_.faces.size());
         for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
             patch_of_[f] = find(f);
+            if (topo_.faces[f].kind == geom::CadSurfaceKind::kPlane) {
+                planes_[f] = plane_of(topo_.faces[f]);
+            }
         }
+        bodies_ = count_bodies(faces_of);
+
+        // Where the sharp edges end, and which of these points are corners. A ring that the
+        // BRep closes in a seam point has no corner there.
+        struct End {
+            std::uint32_t edge = 0;
+            bool last = false;
+            Vec out = Vec::Zero();
+        };
+        std::vector<std::vector<End>> ends(topo_.vertices.size());
+        for (std::uint32_t e = 0; e < topo_.edges.size(); ++e) {
+            if (sharp[e] == 0) {
+                continue;
+            }
+            for (const auto f : faces_of[e]) {
+                sides[e].push_back(patch_of_[f]);
+            }
+            sort_unique(sides[e]);
+            const auto& s = topo_.edges[e].samples;
+            if (topo_.edges[e].v0 < ends.size() && topo_.edges[e].v1 < ends.size()) {
+                const Vec out0 = (s[1] - s[0]).normalized();
+                const Vec out1 = (s[s.size() - 2] - s.back()).normalized();
+                ends[topo_.edges[e].v0].push_back(End{e, false, out0});
+                ends[topo_.edges[e].v1].push_back(End{e, true, out1});
+            }
+        }
+        const auto runs_on = [&](std::uint32_t v) {
+            return ends[v].size() == 2 &&
+                   ends[v][0].out.dot(ends[v][1].out) < -std::cos(0.436) && // 25 degrees
+                   sides[ends[v][0].edge] == sides[ends[v][1].edge];
+        };
+        // The edge that runs on from one end of e.
+        const auto next = [&](std::uint32_t e, bool last) -> std::optional<End> {
+            const auto v = last ? topo_.edges[e].v1 : topo_.edges[e].v0;
+            if (v >= ends.size() || !runs_on(v)) {
+                return std::nullopt;
+            }
+            const auto& pair = ends[v];
+            return pair[0].edge == e && pair[0].last == last ? pair[1] : pair[0];
+        };
         corner_patches_.resize(topo_.vertices.size());
         curves_at_.resize(topo_.vertices.size());
-        for (const auto e : sharp_) {
-            for (const auto f : faces_of[e]) {
-                curves_[e].patches.push_back(patch_of_[f]);
+        std::vector<char> used(topo_.edges.size(), 0);
+        for (std::uint32_t first = 0; first < topo_.edges.size(); ++first) {
+            if (sharp[first] == 0 || used[first] != 0) {
+                continue;
             }
-            sort_unique(curves_[e].patches);
-            for (const auto v : {topo_.edges[e].v0, topo_.edges[e].v1}) {
-                if (v < corner_patches_.size()) {
-                    auto& p = corner_patches_[v];
-                    p.insert(p.end(), curves_[e].patches.begin(), curves_[e].patches.end());
-                    sort_unique(p);
-                    curves_at_[v].push_back(e);
+            // Back to a corner or once around, then forward from there.
+            std::uint32_t e = first;
+            bool forward = true;
+            for (std::size_t guard = 0; guard < topo_.edges.size(); ++guard) {
+                const auto before = next(e, !forward);
+                if (!before || before->edge == first) {
+                    break;
+                }
+                e = before->edge;
+                forward = before->last;
+            }
+            Curve c;
+            const std::uint32_t start = e;
+            c.v0 = forward ? topo_.edges[e].v0 : topo_.edges[e].v1;
+            for (;;) {
+                used[e] = 1;
+                auto s = topo_.edges[e].samples;
+                if (!forward) {
+                    std::reverse(s.begin(), s.end());
+                }
+                if (c.pts.empty()) {
+                    c.pts.push_back(s.front());
+                    c.at.push_back(0.0);
+                }
+                for (std::size_t i = 1; i < s.size(); ++i) {
+                    c.at.push_back(c.at.back() + (s[i] - c.pts.back()).norm());
+                    c.pts.push_back(s[i]);
+                    c.edge_of.push_back(e);
+                }
+                c.v1 = forward ? topo_.edges[e].v1 : topo_.edges[e].v0;
+                const auto after = next(e, forward);
+                if (!after) {
+                    break;
+                }
+                if (after->edge == start) {
+                    c.closed = true;
+                    c.v0 = c.v1 = kNone;
+                    break;
+                }
+                e = after->edge;
+                forward = !after->last;
+                if (used[e] != 0) {
+                    break;
+                }
+            }
+            for (const Vec& p : c.pts) {
+                c.box.extend(p);
+            }
+            c.patches = sides[first];
+            c.straight = !c.closed && c.v0 != c.v1;
+            const Vec along = (c.pts.back() - c.pts.front()).normalized();
+            for (const Vec& p : c.pts) {
+                const Vec d = p - c.pts.front();
+                const Vec across = d - d.dot(along) * along;
+                c.straight = c.straight && across.norm() < 1e-9 * c.at.back();
+            }
+            const auto id = static_cast<std::uint32_t>(curves_.size());
+            for (const auto v : {c.v0, c.v1}) {
+                if (v < curves_at_.size()) {
+                    curves_at_[v].push_back(id);
                     sort_unique(curves_at_[v]);
+                    auto& p = corner_patches_[v];
+                    p.insert(p.end(), c.patches.begin(), c.patches.end());
+                    sort_unique(p);
+                }
+            }
+            curves_.push_back(std::move(c));
+        }
+    }
+    [[nodiscard]] Plane plane_of(const geom::CadFace& face) const {
+        Plane best;
+        double most = 0.0;
+        std::vector<Vec> p;
+        for (const auto e : face.edge_ids) {
+            if (e < topo_.edges.size()) {
+                const auto& s = topo_.edges[e].samples;
+                p.insert(p.end(), s.begin(), s.end());
+            }
+        }
+        if (p.empty()) {
+            return best;
+        }
+        const Vec origin = p.front();
+        Vec reach = Vec::Zero();
+        for (const Vec& q : p) {
+            if ((q - origin).squaredNorm() > reach.squaredNorm()) {
+                reach = q - origin;
+            }
+        }
+        for (const Vec& q : p) {
+            const Vec n = reach.cross(q - origin);
+            if (n.norm() > most) {
+                most = n.norm();
+                best.at = origin;
+                best.normal = n / most;
+            }
+        }
+        return best;
+    }
+    // Groups of faces that share edges.
+    [[nodiscard]] std::size_t
+    count_bodies(const std::vector<std::vector<std::uint32_t>>& faces_of) const {
+        std::vector<std::uint32_t> root(topo_.faces.size());
+        std::iota(root.begin(), root.end(), 0U);
+        const auto find = [&](std::uint32_t f) {
+            while (root[f] != f) {
+                f = root[f] = root[root[f]];
+            }
+            return f;
+        };
+        std::size_t bodies = root.size();
+        for (const auto& faces : faces_of) {
+            for (const auto f : faces) {
+                const auto a = find(f), b = find(faces.front());
+                if (a != b) {
+                    root[a] = b;
+                    --bodies;
                 }
             }
         }
+        return bodies;
     }
 
-    // Arc length and point on a curve's samples next to `p`.
-    [[nodiscard]] std::pair<double, Vec> on_samples(std::uint32_t e, const Vec& p) const {
-        const auto& s = topo_.edges[e].samples;
-        double best = kInf, at = 0.0;
-        Vec q = s.front();
-        for (std::size_t i = 0; i + 1 < s.size(); ++i) {
-            const Vec d = s[i + 1] - s[i];
+    // The point on a curve's samples next to `p`.
+    struct Foot {
+        double at = 0.0;
+        double distance = kInf;
+        std::size_t segment = 0;
+    };
+    [[nodiscard]] Foot on_samples(std::uint32_t e, const Vec& p) const {
+        const Curve& c = curves_[e];
+        Foot best;
+        for (std::size_t i = 0; i + 1 < c.pts.size(); ++i) {
+            const Vec d = c.pts[i + 1] - c.pts[i];
             const double l2 = d.squaredNorm();
-            const double u = l2 > 0.0 ? std::clamp((p - s[i]).dot(d) / l2, 0.0, 1.0) : 0.0;
-            const Vec r = s[i] + u * d;
-            if ((r - p).squaredNorm() < best) {
-                best = (r - p).squaredNorm();
-                q = r;
-                at = curves_[e].at[i] + u * std::sqrt(l2);
+            const double u = l2 > 0.0 ? std::clamp((p - c.pts[i]).dot(d) / l2, 0.0, 1.0) : 0.0;
+            const double away = (c.pts[i] + u * d - p).norm();
+            if (away < best.distance) {
+                best = Foot{c.at[i] + u * std::sqrt(l2), away, i};
             }
         }
-        return {at, q};
+        return best;
     }
     [[nodiscard]] Vec sample_at(std::uint32_t e, double at) const {
-        const auto& s = topo_.edges[e].samples;
+        const auto& s = curves_[e].pts;
         const auto& a = curves_[e].at;
         const auto above = std::upper_bound(a.begin() + 1, a.end() - 1, at);
         const auto i = static_cast<std::size_t>(above - a.begin());
@@ -190,16 +379,56 @@ class Holder {
         return s[i - 1] + u * (s[i] - s[i - 1]);
     }
     [[nodiscard]] std::optional<Vec> exact_on(std::uint32_t e, const Vec& p) const {
-        const auto r = geom::project_point_on_edge(cad_, e, p);
-        return r ? std::optional<Vec>(r->point) : std::nullopt;
+        const Curve& c = curves_[e];
+        if (c.straight) {
+            const Vec d = c.pts.back() - c.pts.front();
+            const double u = std::clamp((p - c.pts.front()).dot(d) / d.squaredNorm(), 0.0, 1.0);
+            return Vec(c.pts.front() + u * d);
+        }
+        const std::size_t i = on_samples(e, p).segment, n = c.edge_of.size();
+        std::optional<Vec> best;
+        std::uint32_t last = kNone;
+        for (const std::size_t k : {i, (i + n - 1) % n, (i + 1) % n}) {
+            if (c.edge_of[k] == last) {
+                continue;
+            }
+            last = c.edge_of[k];
+            const auto q = geom::project_point_on_edge(cad_, last, p);
+            if (q && (!best || (q->point - p).norm() < (*best - p).norm())) {
+                best = q->point;
+            }
+        }
+        return best;
     }
     [[nodiscard]] double length(std::uint32_t e) const { return curves_[e].at.back(); }
 
-    [[nodiscard]] Place corner_place(std::uint32_t v) const {
-        return {On::kCorner, v, corner_patches_[v]};
+    // Bodies that touch share points without sharing edges: there, a point also lies on the
+    // other body's faces.
+    [[nodiscard]] std::vector<std::uint32_t> all_patches(std::vector<std::uint32_t> known,
+                                                         const Vec& p) const {
+        if (bodies_ < 2) {
+            return known;
+        }
+        for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
+            const Plane& plane = planes_[f];
+            if (std::find(known.begin(), known.end(), patch_of_[f]) != known.end() ||
+                (!plane.normal.isZero() && std::abs((p - plane.at).dot(plane.normal)) > eps_)) {
+                continue;
+            }
+            const auto q = geom::project_point_on_face(cad_, f, p);
+            if (q && (q->point - p).norm() <= eps_) {
+                known.push_back(patch_of_[f]);
+            }
+        }
+        sort_unique(known);
+        return known;
     }
-    [[nodiscard]] Place curve_place(std::uint32_t e) const {
-        return {On::kCurve, e, curves_[e].patches};
+    [[nodiscard]] Place corner_place(std::uint32_t v) const {
+        return Place{On::kCorner, v,
+                     all_patches(corner_patches_[v], topo_.vertices[v].position)};
+    }
+    [[nodiscard]] Place curve_place(std::uint32_t e, const Vec& p) const {
+        return Place{On::kCurve, e, all_patches(curves_[e].patches, p)};
     }
     [[nodiscard]] Place place_of(const Vec& p) const {
         for (std::uint32_t v = 0; v < topo_.vertices.size(); ++v) {
@@ -207,20 +436,21 @@ class Holder {
                 return corner_place(v);
             }
         }
-        for (const auto e : sharp_) {
+        for (std::uint32_t e = 0; e < curves_.size(); ++e) {
             if (curves_[e].box.exteriorDistance(p) > 0.1 * h_ ||
-                geom::edge_distance_lower_bound(cad_, e, p) > eps_) {
+                (!curves_[e].straight && on_samples(e, p).distance > 0.1 * h_)) {
                 continue;
             }
             if (const auto q = exact_on(e, p); q && (*q - p).norm() <= eps_) {
-                return curve_place(e);
+                return curve_place(e, p);
             }
         }
         const auto r = geom::project_point_on_surface(cad_, p);
         if (r && r->face_id < patch_of_.size()) {
-            return {On::kFace, r->face_id, {patch_of_[r->face_id]}};
+            const std::vector<std::uint32_t> own{patch_of_[r->face_id]};
+            return Place{On::kFace, r->face_id, all_patches(own, p)};
         }
-        return {On::kFace, kNone, {}};
+        return Place{On::kFace, kNone, {}};
     }
     [[nodiscard]] bool on_curve(std::uint32_t n, std::uint32_t e) const {
         const Place& p = at_[n];
@@ -264,6 +494,118 @@ class Holder {
         }
         outer_ = std::move(outer);
     }
+    // Mirror images of nodes, curves and corners. Left out unless the whole mesh is symmetric.
+    void read_images() {
+        if (mirror_ == nullptr || !mirror_->any()) {
+            return;
+        }
+        const double near_enough = 1e-5 * h_;
+        const MirrorNodeOrbit orbit(*mirror_, x_, near_enough);
+        const unsigned count = orbit.reflection_count() + 1U;
+        std::vector<std::vector<std::uint32_t>> nodes(count), curves(count), corners(count);
+        std::vector<char> in_use(x_.size(), 0);
+        std::set<Tet> all;
+        const auto sorted = [](Tet n) {
+            std::sort(n.begin(), n.end());
+            return n;
+        };
+        for (const Tet& n : t_) {
+            all.insert(sorted(n));
+            for (const auto m : n) {
+                in_use[m] = 1;
+            }
+        }
+        for (unsigned m = 1; m < count; ++m) {
+            nodes[m].assign(x_.size(), kNone);
+            for (std::uint32_t n = 0; n < x_.size(); ++n) {
+                if (in_use[n] == 0) {
+                    continue;
+                }
+                nodes[m][n] = orbit.reflected(n, m);
+                if (nodes[m][n] == kNone) {
+                    return;
+                }
+            }
+            for (const Tet& n : t_) {
+                const Tet other{nodes[m][n[0]], nodes[m][n[1]], nodes[m][n[2]], nodes[m][n[3]]};
+                if (all.count(sorted(other)) == 0) {
+                    return;
+                }
+            }
+            corners[m].assign(topo_.vertices.size(), kNone);
+            for (std::uint32_t v = 0; v < topo_.vertices.size(); ++v) {
+                if (curves_at_[v].empty()) {
+                    continue;
+                }
+                const Vec q = orbit.reflect(topo_.vertices[v].position, m);
+                for (std::uint32_t w = 0; w < topo_.vertices.size(); ++w) {
+                    if (!curves_at_[w].empty() &&
+                        (topo_.vertices[w].position - q).norm() < near_enough) {
+                        corners[m][v] = w;
+                    }
+                }
+                if (corners[m][v] == kNone) {
+                    return;
+                }
+            }
+            for (std::uint32_t e = 0; e < curves_.size(); ++e) {
+                std::uint32_t found = kNone;
+                for (std::uint32_t f = 0; f < curves_.size() && found == kNone; ++f) {
+                    bool same = std::abs(length(e) - length(f)) < 1e-2 * length(e);
+                    for (const double u : {0.21, 0.5, 0.83}) {
+                        if (!same) {
+                            break;
+                        }
+                        const auto here = exact_on(e, sample_at(e, u * length(e)));
+                        if (!here) {
+                            same = false;
+                            break;
+                        }
+                        const Vec q = orbit.reflect(*here, m);
+                        const auto there = exact_on(f, q);
+                        same = there && (*there - q).norm() < near_enough;
+                    }
+                    if (same) {
+                        found = f;
+                    }
+                }
+                if (found == kNone) {
+                    return;
+                }
+                curves[m].push_back(found);
+            }
+        }
+        for (int a = 0; a < 3; ++a) {
+            if (mirror_->plane[static_cast<std::size_t>(a)]) {
+                axes_.push_back(a);
+            }
+        }
+        images_ = count;
+        node_image_ = std::move(nodes);
+        curve_image_ = std::move(curves);
+        corner_image_ = std::move(corners);
+    }
+    [[nodiscard]] Vec reflect(Vec p, unsigned m) const {
+        for (std::size_t i = 0; i < axes_.size(); ++i) {
+            if ((m & (1U << i)) != 0U) {
+                p[axes_[i]] = 2.0 * mirror_->center[axes_[i]] - p[axes_[i]];
+            }
+        }
+        return p;
+    }
+    [[nodiscard]] std::uint32_t image(std::uint32_t n, unsigned m) const {
+        return m == 0U || n == kNone ? n : node_image_[m][n];
+    }
+    // `p` held on every mirror plane that node n lies on.
+    [[nodiscard]] Vec on_planes(std::uint32_t n, Vec p) const {
+        for (std::size_t i = 0; i < axes_.size(); ++i) {
+            if (image(n, 1U << i) == n) {
+                p[axes_[i]] = mirror_->center[axes_[i]];
+            }
+        }
+        return p;
+    }
+
     static constexpr std::size_t at(int k) { return static_cast<std::size_t>(k & 3); }
 
     [[nodiscard]] double volume(const Tet& n) const {
@@ -383,6 +725,9 @@ class Holder {
         x_.push_back(p);
         at_.push_back(std::move(place));
         star_.emplace_back();
+        for (unsigned m = 1; m < images_; ++m) {
+            node_image_[m].push_back(kNone);
+        }
         undo_.push_back({Undo::kAddedNode, n, {}, {}});
         return n;
     }
@@ -411,6 +756,9 @@ class Holder {
                 x_.pop_back();
                 at_.pop_back();
                 star_.pop_back();
+                for (unsigned m = 1; m < images_; ++m) {
+                    node_image_[m].pop_back();
+                }
                 break;
             case Undo::kAddedTet:
                 for (const auto m : t_.back()) {
@@ -454,6 +802,186 @@ class Holder {
         return false;
     }
 
+    // The step on one side only: the nodes it touched, none when it cannot be made. The last
+    // one is the new node of a split.
+    std::vector<std::uint32_t> make_one(const Step& s) {
+        const auto& n = s.n;
+        if (s.kind == Step::kSwap) {
+            return swap_cell(n[0], n[1], n[2], n[3]);
+        }
+        if (s.kind == Step::kMove) {
+            move(n[0], s.p, s.place);
+            return {n[0]};
+        }
+        if (s.kind == Step::kSplitEdge) {
+            if (ring(n[0], n[1]).empty()) {
+                return {};
+            }
+            const auto m = add_node(s.p, s.place);
+            split_edge(n[0], n[1], m);
+            return {n[0], n[1], m};
+        }
+        const auto m = add_node(s.p, s.place);
+        if (!split_face({n[0], n[1], n[2]}, m)) {
+            return {};
+        }
+        return {n[0], n[1], n[2], m};
+    }
+    // The nodes of a step without their order.
+    static std::array<std::uint32_t, 4> key(const Step& s) {
+        auto k = s.n;
+        if (s.kind == Step::kSwap) {
+            std::sort(k.begin(), k.begin() + 2);
+            std::sort(k.begin() + 2, k.end());
+        } else {
+            std::sort(k.begin(), k.end());
+        }
+        return k;
+    }
+    // The step on mirror image m.
+    [[nodiscard]] Step mirrored(const Step& from, unsigned m) const {
+        Step to = from;
+        if (m == 0U) {
+            return to;
+        }
+        for (auto& n : to.n) {
+            n = image(n, m);
+        }
+        to.p = reflect(from.p, m);
+        if (from.kind == Step::kSwap) {
+            return to;
+        }
+        if (from.place.on == On::kCurve) {
+            to.place = curve_place(curve_image_[m][from.place.id], to.p);
+        } else if (from.place.on == On::kCorner) {
+            to.place = corner_place(corner_image_[m][from.place.id]);
+        } else {
+            to.place = at_[to.n[0]]; // a move on its own face
+        }
+        return to;
+    }
+    // Moves the point of a step onto the mirror planes it is its own image about.
+    [[nodiscard]] bool centre(Step& s) const {
+        std::vector<unsigned> self;
+        for (unsigned m = 1; m < images_; ++m) {
+            if (key(mirrored(s, m)) == key(s)) {
+                self.push_back(m);
+            }
+        }
+        if (self.empty() || s.kind == Step::kSwap) {
+            return true;
+        }
+        for (const auto m : self) {
+            if ((s.place.on == On::kCurve && curve_image_[m][s.place.id] != s.place.id) ||
+                (s.place.on == On::kCorner && corner_image_[m][s.place.id] != s.place.id)) {
+                return false;
+            }
+        }
+        const auto middle = [&](const Vec& p) -> Vec {
+            Vec sum = p;
+            for (const auto m : self) {
+                sum += reflect(p, m);
+            }
+            return sum / static_cast<double>(self.size() + 1);
+        };
+        Vec p = middle(s.p);
+        if (s.place.on == On::kCurve) { // where the curve crosses the planes
+            for (int i = 0; i < 20; ++i) {
+                const auto q = exact_on(s.place.id, p);
+                if (!q) {
+                    return false;
+                }
+                if ((*q - p).norm() < eps_) {
+                    break;
+                }
+                p = middle(*q);
+            }
+            const auto q = exact_on(s.place.id, p);
+            if (!q || (*q - p).norm() > eps_) {
+                return false;
+            }
+        }
+        if ((p - s.p).norm() > (s.place.on == On::kCorner ? 1e-5 : 1.0) * h_) {
+            return false;
+        }
+        s.p = p;
+        return true;
+    }
+    // The step on every mirror image. Touched nodes, none when it cannot be made.
+    std::vector<std::uint32_t> make(Step s) {
+        if (images_ == 1U) {
+            return make_one(s);
+        }
+        if (!centre(s)) {
+            return {};
+        }
+        std::vector<Step> steps;
+        std::vector<std::size_t> which(images_, 0);
+        for (unsigned m = 0; m < images_; ++m) {
+            const Step to = mirrored(s, m);
+            std::size_t k = 0;
+            while (k < steps.size() && key(steps[k]) != key(to)) {
+                ++k;
+            }
+            which[m] = k;
+            if (k == steps.size()) {
+                steps.push_back(to);
+            }
+        }
+        const bool splits = s.kind == Step::kSplitEdge || s.kind == Step::kSplitFace;
+        if (splits && !independent(steps)) {
+            return {};
+        }
+        std::vector<std::uint32_t> touched, fresh;
+        for (const Step& one : steps) {
+            const auto got = make_one(one);
+            if (got.empty()) {
+                return {};
+            }
+            touched.insert(touched.end(), got.begin(), got.end());
+            fresh.push_back(got.back());
+        }
+        for (unsigned a = 0; splits && a < images_; ++a) {
+            for (unsigned m = 1; m < images_; ++m) {
+                node_image_[m][fresh[which[a]]] = fresh[which[a ^ m]];
+            }
+        }
+        sort_unique(touched);
+        return touched;
+    }
+    // Two splits in one cell that share a node give a different mesh in the other order, so
+    // they cannot be symmetric.
+    [[nodiscard]] bool independent(const std::vector<Step>& steps) const {
+        const std::size_t size = steps.front().kind == Step::kSplitEdge ? 2 : 3;
+        const auto inside = [&](const Tet& cell, const Step& s) {
+            for (std::size_t k = 0; k < size; ++k) {
+                if (!has(cell, s.n[k])) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            for (const auto c : ring(steps[i].n[0], steps[i].n[1])) {
+                if (!inside(t_[c], steps[i])) {
+                    continue;
+                }
+                for (std::size_t j = i + 1; j < steps.size(); ++j) {
+                    bool share = false;
+                    for (std::size_t k = 0; k < size; ++k) {
+                        const auto n = steps[i].n[k];
+                        share = share || n == steps[j].n[0] || n == steps[j].n[1] ||
+                                n == steps[j].n[2];
+                    }
+                    if (share && inside(t_[c], steps[j])) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     // ---- moving nodes for shape --------------------------------------------------------
     // Where node n goes when pushed to p: it keeps to its own curve or face.
     [[nodiscard]] std::optional<Vec> held(std::uint32_t n, const Vec& p) const {
@@ -465,6 +993,9 @@ class Holder {
             return exact_on(place.id, p);
         }
         if (place.on == On::kFace && place.id != kNone) {
+            if (const Plane& plane = planes_[place.id]; !plane.normal.isZero()) {
+                return Vec(p - (p - x_[n]).dot(plane.normal) * plane.normal);
+            }
             const auto r = geom::project_point_on_face(cad_, place.id, p);
             if (r && r->support_kind != geom::CadSupportKind::kEdge &&
                 r->support_kind != geom::CadSupportKind::kVertex) {
@@ -484,6 +1015,18 @@ class Holder {
         }
         const Vec from = x_[n];
         Vec keep = from;
+        std::vector<unsigned> others; // the images that are another node
+        for (unsigned m = 1; m < images_; ++m) {
+            if (image(n, m) != n) {
+                others.push_back(m);
+            }
+        }
+        const auto set = [&](const Vec& p) {
+            x_[n] = p;
+            for (const auto m : others) {
+                x_[image(n, m)] = reflect(p, m);
+            }
+        };
         std::vector<Vec> ways;
         Vec middle = Vec::Zero();
         double size = 0.0;
@@ -526,16 +1069,16 @@ class Holder {
                 const Vec base = keep;
                 bool better = false;
                 for (const Vec& w : ways) {
-                    Vec p = base + step * size * w;
+                    Vec p = on_planes(n, base + step * size * w);
                     if (place.on != On::kInside) {
                         const auto q = held(n, p);
                         if (!q || (*q - base).norm() < 1e-3 * step * size ||
                             (*q - base).norm() > 1.5 * step * size) {
                             continue;
                         }
-                        p = *q;
+                        p = on_planes(n, *q);
                     }
-                    x_[n] = p;
+                    set(p);
                     const double q = star_quality(n);
                     if (q > best + 1e-6) {
                         best = q;
@@ -548,9 +1091,20 @@ class Holder {
                 }
             }
         }
-        x_[n] = from;
+        set(from);
+        if (moved && place.on == On::kFace && !planes_[place.id].normal.isZero()) {
+            // Still inside the outline of the face?
+            const auto r = geom::project_point_on_face(cad_, place.id, keep);
+            moved = r && (r->point - keep).norm() <= 1e-3 * h_;
+        }
         if (moved) {
             move(n, keep);
+            std::set<std::uint32_t> done{n};
+            for (const auto m : others) {
+                if (done.insert(image(n, m)).second) {
+                    move(image(n, m), reflect(keep, m));
+                }
+            }
         }
         return moved;
     }
@@ -574,8 +1128,15 @@ class Holder {
             }
             sort_unique(poor);
             bool moved = false;
+            std::set<std::uint32_t> done;
             for (const auto n : poor) {
+                if (done.count(n) != 0) {
+                    continue;
+                }
                 moved = improve(n) || moved;
+                for (unsigned m = 1; m < images_; ++m) {
+                    done.insert(image(n, m));
+                }
             }
             if (!moved) {
                 break;
@@ -589,27 +1150,57 @@ class Holder {
     }
 
     // Tries every way, keeps the one with the best worst cell; -1 when none is sound.
-    template <class Way> int best_way(std::vector<std::pair<double, Way>>& ways) {
+    int best_way(const std::vector<Way>& ways) {
         int best = -1;
         double top = -kInf;
         const std::size_t mark = undo_.size();
         for (std::size_t k = 0; k < ways.size(); ++k) {
-            const auto seeds = ways[k].second();
+            double before = 1.0;
+            for (const auto n : ways[k].step.n) {
+                if (n != kNone) {
+                    before = std::min(before, star_quality(n));
+                }
+            }
+            const auto seeds = make(ways[k].step);
             const double q = seeds.empty() ? -1.0 : relax(seeds);
             rollback(mark);
-            if (q >= kAccept && std::min(q, kPlenty) - ways[k].first > top) {
-                top = std::min(q, kPlenty) - ways[k].first;
+            const double value = std::min(q, kPlenty) - ways[k].cost;
+            if (q > 0.0 && q >= std::min(kAccept, before) && value > top) {
+                top = value;
                 best = static_cast<int>(k);
             }
         }
         if (best >= 0) {
-            touched_ = ways[static_cast<std::size_t>(best)].second();
+            const std::size_t old = x_.size();
+            touched_ = make(ways[static_cast<std::size_t>(best)].step);
             relax(touched_);
             undo_.clear();
+            for (std::size_t n = old; n < x_.size(); ++n) {
+                outer_.push_back(static_cast<std::uint32_t>(n));
+            }
         }
         return best;
     }
-    using Way = std::function<std::vector<std::uint32_t>()>;
+    static Way move_way(double cost, std::uint32_t n, const Vec& p, const Place& place) {
+        return Way{cost, Step{Step::kMove, {n, kNone, kNone, kNone}, p, place}};
+    }
+
+    // Nodes the fill left beside the surface.
+    void land() {
+        const std::vector<std::uint32_t> all = outer_;
+        for (const auto n : all) {
+            fill_progress_poll();
+            if (at_[n].on != On::kFace || at_[n].id == kNone) {
+                continue;
+            }
+            const auto r = geom::project_point_on_surface(cad_, x_[n]);
+            if (r && (r->point - x_[n]).norm() > 1e-3 * h_) {
+                std::vector<Way> ways;
+                ways.push_back(move_way(0.0, n, r->point, place_of(r->point)));
+                best_way(ways);
+            }
+        }
+    }
 
     // ---- corners -----------------------------------------------------------------------
     // The outer faces nearest to p, looked up around the outer nodes nearest to p.
@@ -661,28 +1252,24 @@ class Holder {
         return best;
     }
     // Ways to get a node at p by opening the outer face there.
-    void add_insertions(std::vector<std::pair<double, Way>>& ways, const Spot& spot, const Vec& p,
-                        const Place& place) {
+    static void add_insertions(std::vector<Way>& ways, const Spot& spot, const Vec& p,
+                               const Place& place) {
         if (spot.distance == kInf) {
             return;
         }
+        const auto& f = spot.face;
         for (std::size_t k = 0; k < 3; ++k) {
-            const auto a = spot.face[(k + 1) % 3], b = spot.face[(k + 2) % 3];
             if (spot.w[k] < 0.34) {
-                ways.emplace_back(0.02, [this, a, b, p, place] {
-                    const auto m = add_node(p, place);
-                    split_edge(a, b, m);
-                    return std::vector<std::uint32_t>{a, b, m};
-                });
+                ways.push_back(
+                    Way{0.02, Step{Step::kSplitEdge,
+                                   {f[(k + 1) % 3], f[(k + 2) % 3], kNone, kNone},
+                                   p,
+                                   place}});
             }
         }
         if (*std::min_element(spot.w.begin(), spot.w.end()) > 0.05) {
-            const auto f = spot.face;
-            ways.emplace_back(0.02, [this, f, p, place] {
-                const auto m = add_node(p, place);
-                split_face(f, m);
-                return std::vector<std::uint32_t>{f[0], f[1], f[2], m};
-            });
+            ways.push_back(
+                Way{0.02, Step{Step::kSplitFace, {f[0], f[1], f[2], kNone}, p, place}});
         }
     }
     [[nodiscard]] std::vector<std::uint32_t> nearest_outer(const Vec& p, std::size_t count) const {
@@ -718,7 +1305,7 @@ class Holder {
             const Vec p = exact ? exact->point : topo_.vertices[v].position;
             const Place place = corner_place(v);
             const auto near = nearest_outer(p, 8);
-            std::vector<std::pair<double, Way>> ways;
+            std::vector<Way> ways;
             for (const auto n : near) {
                 const Place& was = at_[n];
                 const bool free =
@@ -727,23 +1314,19 @@ class Holder {
                                                                 curves_at_[v].end(), was.id));
                 const double way = (x_[n] - p).norm();
                 if (free && ways.size() < 4 && way < 1.2 * local_size(n)) {
-                    ways.emplace_back(0.05 * way / local_size(n), [this, n, p, place] {
-                        move(n, p, place);
-                        return std::vector<std::uint32_t>{n};
-                    });
+                    ways.push_back(move_way(0.05 * way / local_size(n), n, p, place));
                 }
             }
             add_insertions(ways, nearest_skin(p, near), p, place);
-            const std::size_t before = x_.size();
-            if (best_way(ways) >= 0) {
-                ++report_.corners;
-                note_new_nodes(before);
+            if (best_way(ways) < 0) {
+                continue;
             }
-        }
-    }
-    void note_new_nodes(std::size_t before) {
-        for (std::size_t n = before; n < x_.size(); ++n) {
-            outer_.push_back(static_cast<std::uint32_t>(n));
+            for (const auto n : touched_) {
+                if (at_[n].on == On::kCorner && done[at_[n].id] == 0) {
+                    done[at_[n].id] = 1;
+                    ++report_.corners;
+                }
+            }
         }
     }
 
@@ -761,14 +1344,14 @@ class Holder {
         std::pair<std::uint32_t, double> best{kNone, 0.0};
         Eigen::AlignedBox3d box(p);
         box.extend(q);
-        for (const auto e : sharp_) {
+        for (std::uint32_t e = 0; e < curves_.size(); ++e) {
             const Curve& c = curves_[e];
             const bool left = meet(c.patches, at_[a].patches);
             const bool right = meet(c.patches, at_[b].patches);
             if ((!left && !right) || c.box.exteriorDistance(box) > 2.0 * l) {
                 continue;
             }
-            const auto& s = topo_.edges[e].samples;
+            const auto& s = c.pts;
             for (std::size_t i = 0; i + 1 < s.size(); ++i) {
                 const Vec d1 = q - p, d2 = s[i + 1] - s[i], r = p - s[i];
                 const double A = d1.squaredNorm(), E = d2.squaredNorm(), f = d2.dot(r);
@@ -822,46 +1405,38 @@ class Holder {
                 continue;
             }
             const double l = (x_[a] - x_[b]).norm(), whole = length(e);
-            std::vector<std::pair<double, Way>> ways;
-            std::vector<int> kinds;
+            std::vector<Way> ways;
             if (on_curve(side[0], e) && on_curve(side[1], e)) {
-                ways.emplace_back(-0.03, [this, a = a, b = b, c = side[0], d = side[1]] {
-                    return swap_cell(a, b, c, d);
-                });
-                kinds.push_back(0);
+                ways.push_back(Way{-0.03, Step{Step::kSwap, {a, b, side[0], side[1]}}});
             }
             for (const auto n : {a, b}) {
-                if (at_[n].on != On::kFace) {
-                    continue;
-                }
                 const auto q = exact_on(e, x_[n]);
-                if (q && (*q - x_[n]).norm() < 0.7 * l) {
-                    ways.emplace_back(0.03, [this, n, p = *q, e = e] {
-                        move(n, p, curve_place(e));
-                        return std::vector<std::uint32_t>{n};
-                    });
-                    kinds.push_back(1);
+                if (at_[n].on == On::kFace && q && (*q - x_[n]).norm() < 0.7 * l) {
+                    ways.push_back(move_way(0.03, n, *q, curve_place(e, *q)));
                 }
             }
             const double end = curves_[e].closed ? 0.0 : std::min(0.3 * l, 0.5 * whole);
-            const auto q = exact_on(e, sample_at(e, std::clamp(s, end, whole - end)));
-            if (q) {
-                ways.emplace_back(0.05, [this, a = a, b = b, p = *q, e = e] {
-                    const auto m = add_node(p, curve_place(e));
-                    split_edge(a, b, m);
-                    return std::vector<std::uint32_t>{a, b, m};
-                });
-                kinds.push_back(2);
+            if (const auto q = exact_on(e, sample_at(e, std::clamp(s, end, whole - end)))) {
+                ways.push_back(Way{0.05, Step{Step::kSplitEdge,
+                                              {a, b, kNone, kNone},
+                                              *q,
+                                              curve_place(e, *q)}});
             }
-            const std::size_t before = x_.size();
             const int k = best_way(ways);
             if (k < 0) {
                 continue;
             }
-            const int kind = kinds[static_cast<std::size_t>(k)];
-            ++(kind == 0 ? report_.swapped : kind == 1 ? report_.moved : report_.split);
-            note_new_nodes(before);
+            tally(ways[static_cast<std::size_t>(k)].step.kind);
             push_skin(queue, touched_);
+        }
+    }
+    void tally(Step::Kind kind) {
+        if (kind == Step::kSwap) {
+            ++report_.swapped;
+        } else if (kind == Step::kMove) {
+            ++report_.moved;
+        } else {
+            ++report_.split;
         }
     }
     // The outer edge a-b, with c and d across it, becomes c-d: one cell more where the skin
@@ -905,14 +1480,15 @@ class Holder {
     chain(std::uint32_t e, const std::vector<std::uint32_t>& nodes) const {
         std::vector<std::pair<double, std::uint32_t>> out;
         for (const auto n : nodes) {
-            if (at_[n].on == On::kCorner && !curves_[e].closed) {
-                if (topo_.edges[e].v0 == at_[n].id) {
+            if (at_[n].on == On::kCorner) { // both ends when the curve comes back to it
+                if (curves_[e].v0 == at_[n].id) {
                     out.emplace_back(0.0, n);
-                } else if (topo_.edges[e].v1 == at_[n].id) {
+                }
+                if (curves_[e].v1 == at_[n].id) {
                     out.emplace_back(length(e), n);
                 }
             } else {
-                out.emplace_back(on_samples(e, x_[n]).first, n);
+                out.emplace_back(on_samples(e, x_[n]).at, n);
             }
         }
         std::sort(out.begin(), out.end());
@@ -936,11 +1512,12 @@ class Holder {
         }
         return out;
     }
-    void close_gaps() {
-        auto by_curve = nodes_by_curve();
-        for (const auto e : sharp_) {
-            auto& nodes = by_curve[e];
-            std::set<Edge> given_up;
+    // True when it changed something.
+    bool close_gaps() {
+        bool changed = false;
+        std::set<Edge> given_up;
+        for (std::uint32_t e = 0; e < curves_.size(); ++e) {
+            auto nodes = nodes_by_curve()[e];
             for (std::size_t budget = 4 * nodes.size() + 40; budget-- > 0;) {
                 fill_progress_poll();
                 const auto c = chain(e, nodes);
@@ -957,84 +1534,85 @@ class Holder {
                     break;
                 }
                 const auto a = c[k].second, b = c[k + 1].second;
-                double s = 0.5 * (c[k].first + c[k + 1].first);
-                if (s > length(e)) {
-                    s -= length(e);
-                }
-                const std::size_t before = x_.size();
-                const auto added = close_gap(e, a, b, s);
-                if (added == kNone) {
+                if (!close_gap(e, a, b, c[k].first, c[k + 1].first)) {
                     given_up.insert(std::minmax(a, b));
                     continue;
                 }
-                note_new_nodes(before);
-                if (added != a) {
-                    nodes.push_back(added);
+                changed = true;
+                for (const auto n : touched_) {
+                    if (on_curve(n, e)) {
+                        nodes.push_back(n);
+                    }
                 }
+                sort_unique(nodes);
             }
         }
+        return changed;
     }
-    // One step on the stretch a..b of curve e: a cell swapped, or a node more on it. Returns
-    // the new node, `a` for a swap, kNone when nothing sound was found.
-    std::uint32_t close_gap(std::uint32_t e, std::uint32_t a, std::uint32_t b, double s) {
-        const auto exact = exact_on(e, sample_at(e, s));
-        if (!exact) {
-            return kNone;
-        }
-        const Vec p = *exact;
-        std::vector<std::pair<double, Way>> ways;
-        std::vector<int> kinds;
-        std::vector<std::uint32_t> near;
-        for (const auto n : {a, b}) {
-            for (const auto& f : skin_at(n)) {
-                near.insert(near.end(), f.begin(), f.end());
+    // One step on the stretch a..b of curve e: a cell swapped, or a node more on it.
+    bool close_gap(std::uint32_t e, std::uint32_t a, std::uint32_t b, double from, double to) {
+        std::vector<Way> ways;
+        const auto add_swap = [&](std::uint32_t u, std::uint32_t v) {
+            const auto side = beside(u, v);
+            if (side.size() == 2 && ((side[0] == a && side[1] == b) ||
+                                     (side[0] == b && side[1] == a))) {
+                ways.push_back(Way{-0.03, Step{Step::kSwap, {u, v, a, b}}});
+            }
+        };
+        const auto between = ring(a, b);
+        if (between.empty()) {
+            for (const auto& f : skin_at(a)) {
+                add_swap(f[1], f[2]);
             }
         }
-        sort_unique(near);
-        // One outer edge between a and b.
-        if (ring(a, b).empty()) {
-            for (const auto& f : skin_at(a)) {
-                const auto side = beside(f[1], f[2]);
-                if (side.size() == 2 && ((side[0] == a && side[1] == b) ||
-                                         (side[0] == b && side[1] == a))) {
-                    ways.emplace_back(-0.03, [this, u = f[1], v = f[2], a, b] {
-                        return swap_cell(u, v, a, b);
-                    });
-                    kinds.push_back(0);
+        for (const auto i : between) { // a cell bridges the inner edge a-b
+            std::vector<std::uint32_t> rest;
+            for (const auto n : t_[i]) {
+                if (n != a && n != b) {
+                    rest.push_back(n);
                 }
             }
+            add_swap(rest[0], rest[1]);
         }
-        const double gap = (x_[a] - x_[b]).norm();
-        for (const auto n : near) {
-            if (at_[n].on != On::kFace || !meet(at_[n].patches, curves_[e].patches)) {
+        const double gap = to - from, size = std::min(local_size(a), local_size(b));
+        std::vector<double> stops;
+        if (gap > 2.0 * size) {
+            stops = {from + size, to - size};
+        } else if (gap > 0.25 * size) {
+            stops = {0.5 * (from + to)};
+        }
+        for (const double stop : stops) {
+            const double s = curves_[e].closed ? std::fmod(stop, length(e)) : stop;
+            const auto exact = exact_on(e, sample_at(e, s));
+            if (!exact) {
                 continue;
             }
-            const auto q = exact_on(e, x_[n]);
-            if (q && (*q - x_[n]).norm() < 0.7 * local_size(n) &&
-                (*q - x_[a]).norm() > 0.2 * gap && (*q - x_[b]).norm() > 0.2 * gap &&
-                (*q - x_[a]).norm() < gap && (*q - x_[b]).norm() < gap) {
-                ways.emplace_back(0.03, [this, n, q = *q, e] {
-                    move(n, q, curve_place(e));
-                    return std::vector<std::uint32_t>{n};
-                });
-                kinds.push_back(static_cast<int>(n) + 3);
+            const Vec p = *exact;
+            const auto near = nearest_outer(p, 12);
+            for (const auto n : near) {
+                if (at_[n].on != On::kFace || !meet(at_[n].patches, curves_[e].patches)) {
+                    continue;
+                }
+                const auto q = exact_on(e, x_[n]);
+                if (!q || (*q - x_[n]).norm() > 0.7 * local_size(n)) {
+                    continue;
+                }
+                double where = on_samples(e, *q).at;
+                if (curves_[e].closed && where < from) {
+                    where += length(e);
+                }
+                if (std::min(where - from, to - where) > 0.2 * std::min(gap, size)) {
+                    ways.push_back(move_way(0.03, n, *q, curve_place(e, *q)));
+                }
             }
+            add_insertions(ways, nearest_skin(p, near), p, curve_place(e, p));
         }
-        if (gap > 0.25 * std::min(local_size(a), local_size(b))) {
-            add_insertions(ways, nearest_skin(p, near), p, curve_place(e));
-        }
-        const std::size_t before = x_.size();
         const int k = best_way(ways);
         if (k < 0) {
-            return kNone;
+            return false;
         }
-        if (static_cast<std::size_t>(k) < kinds.size()) {
-            const int kind = kinds[static_cast<std::size_t>(k)];
-            ++(kind == 0 ? report_.swapped : report_.moved);
-            return kind == 0 ? a : static_cast<std::uint32_t>(kind - 3);
-        }
-        ++report_.split;
-        return static_cast<std::uint32_t>(before);
+        tally(ways[static_cast<std::size_t>(k)].step.kind);
+        return true;
     }
 
     // ---- the end ------------------------------------------------------------------------
@@ -1063,7 +1641,7 @@ class Holder {
             }
         }
         const auto by_curve = nodes_by_curve();
-        for (const auto e : sharp_) {
+        for (std::uint32_t e = 0; e < curves_.size(); ++e) {
             const auto c = chain(e, by_curve[e]);
             if (c.size() < 2) {
                 report_.length_left += length(e);
@@ -1086,8 +1664,14 @@ class Holder {
     std::vector<Vec>& x_;
     std::vector<Tet>& t_;
     double h_, eps_;
+    const MirrorFrame* mirror_;
+    std::vector<int> axes_; // normals of the mirror planes
+    unsigned images_ = 1;   // the mesh and its mirror images
+    std::vector<std::vector<std::uint32_t>> node_image_, curve_image_, corner_image_;
     std::vector<Curve> curves_;
-    std::vector<std::uint32_t> sharp_, patch_of_;
+    std::vector<std::uint32_t> patch_of_;
+    std::vector<Plane> planes_;
+    std::size_t bodies_ = 1;
     std::vector<std::vector<std::uint32_t>> corner_patches_, curves_at_;
     std::vector<Place> at_;
     std::vector<char> live_;
@@ -1097,20 +1681,54 @@ class Holder {
     SharpEdgeReport report_;
 };
 
+// Edges of the skin that are not between two faces.
+std::size_t torn_edges(const std::vector<Tet>& tets) {
+    std::unordered_map<TriKey, char, TriKeyMixHash> faces;
+    faces.reserve(2 * tets.size());
+    for (const Tet& n : tets) {
+        for (const auto& f : detail::kTetFaces) {
+            const TriKey k =
+                sorted_tri_key(n[static_cast<std::size_t>(f[0])], n[static_cast<std::size_t>(f[1])],
+                               n[static_cast<std::size_t>(f[2])]);
+            const auto [it, fresh] = faces.try_emplace(k, char{1});
+            if (!fresh) {
+                faces.erase(it);
+            }
+        }
+    }
+    std::vector<Edge> edges;
+    edges.reserve(3 * faces.size());
+    for (const auto& [f, one] : faces) {
+        edges.emplace_back(f[0], f[1]);
+        edges.emplace_back(f[1], f[2]);
+        edges.emplace_back(f[0], f[2]);
+    }
+    std::sort(edges.begin(), edges.end());
+    std::size_t torn = 0;
+    for (auto it = edges.begin(); it != edges.end();) {
+        const auto next = std::upper_bound(it, edges.end(), *it);
+        torn += next - it != 2 ? 1U : 0U;
+        it = next;
+    }
+    return torn;
+}
+
 } // namespace
 
 SharpEdgeReport hold_sharp_edges(const geom::CadModel& cad, const geom::CadTopology& topo,
                                  std::vector<Eigen::Vector3d>& nodes,
                                  std::vector<std::array<std::uint32_t, 4>>& tets, double h,
+                                 const MirrorFrame* mirror,
                                  std::vector<BoundarySupport>* owners) {
     const auto nodes_before = nodes;
     const auto tets_before = tets;
-    Holder holder(cad, topo, nodes, tets, h);
+    Holder holder(cad, topo, nodes, tets, h, mirror);
     SharpEdgeReport report = holder.run();
     const auto buried = [&](const auto& x, const auto& t) {
         return count_buried_free_tet_faces(x, t, h).n_buried;
     };
-    if (buried(nodes, tets) > buried(nodes_before, tets_before)) {
+    if (torn_edges(tets) > torn_edges(tets_before) ||
+        buried(nodes, tets) > buried(nodes_before, tets_before)) {
         nodes = nodes_before;
         tets = tets_before;
         report.reverted = true;
@@ -1118,12 +1736,9 @@ SharpEdgeReport hold_sharp_edges(const geom::CadModel& cad, const geom::CadTopol
     }
     if (owners != nullptr) {
         owners->resize(nodes.size());
-        const auto& places = holder.places();
-        for (std::size_t n = 0; n < places.size(); ++n) {
-            if (places[n].on == On::kCorner) {
-                (*owners)[n] = {BoundarySupportKind::kCadVertex, places[n].id};
-            } else if (places[n].on == On::kCurve) {
-                (*owners)[n] = {BoundarySupportKind::kCadEdge, places[n].id};
+        for (std::uint32_t n = 0; n < nodes.size(); ++n) {
+            if (const auto owner = holder.owner(n)) {
+                (*owners)[n] = *owner;
             }
         }
     }

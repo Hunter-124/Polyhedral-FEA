@@ -2091,10 +2091,10 @@ static VolumeMeshOutput volume_mesh_impl(
         }
         out.boundary_quads = fea::extract_boundary_faces(out.mesh);
         out.mesher_note += std::format(
-            " | sharp_edges corners={} moved={} split={} swapped={} corners_left={} "
-            "length_left={:.3g} m minQ={:.3f}{}",
-            edges.corners, edges.moved, edges.split, edges.swapped, edges.corners_left,
-            edges.length_left, edges.q_min,
+            " | sharp_edges corners={} moved={} split={} swapped={} blocked={} "
+            "corners_left={} length_left={:.3g} m minQ={:.3f}{}",
+            edges.corners, edges.moved, edges.split, edges.swapped, edges.blocked,
+            edges.corners_left, edges.length_left, edges.q_min,
             edges.reverted  ? " REVERTED"
             : edges.skipped ? " SKIPPED (inverted cells)"
                             : "");

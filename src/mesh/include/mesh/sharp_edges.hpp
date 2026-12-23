@@ -31,6 +31,7 @@ struct SharpEdgeReport {
     std::size_t moved = 0;        ///< nodes moved onto a curve
     std::size_t split = 0;        ///< cuts across a curve replaced by a node on it
     std::size_t swapped = 0;      ///< cuts across a curve closed or opened by one cell
+    std::size_t blocked = 0;      ///< changes refused: the skin would run through itself
     std::size_t corners_left = 0; ///< CAD corners still without a node
     double length_left = 0.0;     ///< length of CAD edge that no outer mesh edge follows
     double q_min = 0.0;           ///< smallest shape quality among the cells it touched

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -33,7 +34,7 @@ using Edge = std::pair<std::uint32_t, std::uint32_t>;
 constexpr double kInf = std::numeric_limits<double>::infinity();
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 
-constexpr double kGoal = 0.12;   // cells below this shape quality get their nodes moved
+constexpr double kGoal = 0.12; // cells below this shape quality get their nodes moved
 // No change may leave a cell below this, unless it was there before. The scaled Jacobian of
 // a cell is never below its shape quality, and hosts repair cells under 0.034 by merging
 // nodes, which would undo an edge again.
@@ -96,7 +97,8 @@ class Holder {
            std::vector<Tet>& tets, double h, const MirrorFrame* mirror,
            std::size_t max_nodes, std::size_t max_tets)
         : cad_(cad), topo_(topo), x_(nodes), t_(tets), h_(h), mirror_(mirror),
-          max_nodes_(max_nodes > 0 ? max_nodes : kNone), max_tets_(max_tets > 0 ? max_tets : kNone) {
+          max_nodes_(max_nodes > 0 ? max_nodes : kNone),
+          max_tets_(max_tets > 0 ? max_tets : kNone) {
         // Mirrored nodes come back within 1e-7 of the part's size, so allow a little more.
         Eigen::AlignedBox3d box;
         for (const Vec& p : x_) {
@@ -324,6 +326,7 @@ class Holder {
             }
             curves_.push_back(std::move(c));
         }
+        faces_of_ = std::move(faces_of);
     }
     [[nodiscard]] Plane plane_of(const geom::CadFace& face) const {
         Plane best;
@@ -527,6 +530,170 @@ class Holder {
             at_[outer[k]] = std::move(found[k]);
         }
         outer_ = std::move(outer);
+        reach_.assign(x_.size(), 0.0);
+        bucket_of_.resize(x_.size());
+        for (const auto n : outer_) {
+            set_reach(n);
+            put(n);
+        }
+    }
+    // Outer nodes by place, in cubes of the element size.
+    using Cube = std::array<long long, 3>;
+    struct CubeHash {
+        std::size_t operator()(const Cube& c) const noexcept {
+            return static_cast<std::size_t>(c[0]) * 73856093U ^
+                   static_cast<std::size_t>(c[1]) * 19349663U ^
+                   static_cast<std::size_t>(c[2]) * 83492791U;
+        }
+    };
+    [[nodiscard]] Cube cube(const Vec& p) const {
+        Cube c{};
+        for (int a = 0; a < 3; ++a) {
+            c[static_cast<std::size_t>(a)] = static_cast<long long>(std::floor(p[a] / h_));
+        }
+        return c;
+    }
+    void put(std::uint32_t n) {
+        bucket_of_[n] = cube(x_[n]);
+        buckets_[bucket_of_[n]].push_back(n);
+    }
+    void take(std::uint32_t n) {
+        auto& bucket = buckets_[bucket_of_[n]];
+        bucket.erase(std::remove(bucket.begin(), bucket.end(), n), bucket.end());
+    }
+    template <class Do> void each_outer_in(const Vec& low, const Vec& high, Do&& act) const {
+        const Cube a = cube(low), b = cube(high);
+        for (long long i = a[0]; i <= b[0]; ++i) {
+            for (long long j = a[1]; j <= b[1]; ++j) {
+                for (long long k = a[2]; k <= b[2]; ++k) {
+                    const auto it = buckets_.find(Cube{i, j, k});
+                    if (it != buckets_.end()) {
+                        for (const auto n : it->second) {
+                            act(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The longest outer mesh edge at n.
+    void set_reach(std::uint32_t n) {
+        reach_[n] = 0.0;
+        for (const auto& f : skin_at(n)) {
+            reach_[n] = std::max(
+                {reach_[n], (x_[f[1]] - x_[n]).norm(), (x_[f[2]] - x_[n]).norm()});
+        }
+        longest_ = std::max(longest_, reach_[n]);
+    }
+
+    // ---- does the skin run through itself? ---------------------------------------------
+    using Tri = std::array<std::uint32_t, 3>;
+    [[nodiscard]] bool pierces(std::uint32_t from, std::uint32_t to, const Tri& f) const {
+        const Vec &p = x_[from], &q = x_[to], &a = x_[f[0]], &b = x_[f[1]], &c = x_[f[2]];
+        const double none = 1e-9 * h_ * h_ * h_; // touching is not passing through
+        const Vec n = (b - a).cross(c - a);
+        const double over = n.dot(p - a), under = n.dot(q - a);
+        if (std::min(std::abs(over), std::abs(under)) <= none || (over > 0.0) == (under > 0.0)) {
+            return false;
+        }
+        const Vec d = q - p;
+        const double u = d.dot((a - p).cross(b - p)), v = d.dot((b - p).cross(c - p)),
+                     w = d.dot((c - p).cross(a - p));
+        return (u > none && v > none && w > none) || (u < -none && v < -none && w < -none);
+    }
+    [[nodiscard]] bool cross(const Tri& f, const Tri& g) const {
+        const auto on = [](const Tri& t, std::uint32_t n) {
+            return t[0] == n || t[1] == n || t[2] == n;
+        };
+        int shared = 0;
+        for (const auto n : f) {
+            shared += on(g, n) ? 1 : 0;
+        }
+        if (shared > 1) {
+            return false; // side by side: their cells are sound, so they do not fold over
+        }
+        const auto one_way = [&](const Tri& e, const Tri& t) {
+            for (std::size_t k = 0; k < 3; ++k) {
+                const auto a = e[k], b = e[(k + 1) % 3];
+                if (!on(t, a) && !on(t, b) && pierces(a, b, t)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        return one_way(f, g) || one_way(g, f);
+    }
+    // Pairs of outer faces that run through each other, with at least one at these nodes. The
+    // quality of the cells at a node cannot show this: the other face is across a gap. Where
+    // the skin did so from the start, nothing is changed.
+    [[nodiscard]] std::size_t crossings(const std::vector<std::uint32_t>& at_nodes) const {
+        const auto sorted = [](Tri f) {
+            std::sort(f.begin(), f.end());
+            return f;
+        };
+        std::set<Tri> own;
+        Eigen::AlignedBox3d box;
+        for (const auto n : at_nodes) {
+            for (const auto& f : skin_at(n)) {
+                own.insert(sorted(f));
+                for (const auto m : f) {
+                    box.extend(x_[m]);
+                }
+            }
+        }
+        if (own.empty()) {
+            return 0;
+        }
+        std::set<Tri> others;
+        const Vec margin = Vec::Constant(longest_);
+        each_outer_in(box.min() - margin, box.max() + margin, [&](std::uint32_t n) {
+            if (box.exteriorDistance(x_[n]) > reach_[n]) {
+                return;
+            }
+            for (const auto& f : skin_at(n)) {
+                const Tri k = sorted(f);
+                if (own.count(k) == 0) {
+                    others.insert(k);
+                }
+            }
+        });
+        const auto box_of = [&](const Tri& f) {
+            Eigen::AlignedBox3d b(x_[f[0]]);
+            b.extend(x_[f[1]]);
+            b.extend(x_[f[2]]);
+            return b;
+        };
+        std::size_t count = 0;
+        for (auto f = own.begin(); f != own.end(); ++f) {
+            const auto b = box_of(*f);
+            for (auto g = std::next(f); g != own.end(); ++g) {
+                count += b.intersects(box_of(*g)) && cross(*f, *g) ? 1U : 0U;
+            }
+            for (const auto& g : others) {
+                count += b.intersects(box_of(g)) && cross(*f, g) ? 1U : 0U;
+            }
+        }
+        return count;
+    }
+    // Did the changes since `mark` push the skin through itself? Takes them back if so.
+    bool pushed_through(std::size_t mark) {
+        std::vector<std::uint32_t> nodes;
+        for (std::size_t i = mark; i < undo_.size(); ++i) {
+            const Undo& u = undo_[i];
+            if (u.what == Undo::kMoved || u.what == Undo::kAddedNode) {
+                nodes.push_back(u.id);
+            } else {
+                nodes.insert(nodes.end(), t_[u.id].begin(), t_[u.id].end());
+            }
+        }
+        sort_unique(nodes);
+        const std::size_t after = crossings(nodes);
+        if (after == 0) {
+            return false;
+        }
+        rollback(mark);
+        ++report_.blocked;
+        return true;
     }
     // Mirror images of nodes, curves and corners. Left out unless the whole mesh is symmetric.
     void read_images() {
@@ -1217,8 +1384,7 @@ class Holder {
 
     // Tries every way, keeps the one with the best worst cell; -1 when none is sound.
     int best_way(const std::vector<Way>& ways) {
-        int best = -1;
-        double top = -kInf;
+        std::vector<std::pair<double, int>> sound;
         const std::size_t mark = undo_.size();
         for (std::size_t k = 0; k < ways.size(); ++k) {
             double before = 1.0;
@@ -1230,33 +1396,60 @@ class Holder {
             const auto seeds = make(ways[k].step);
             const double q = seeds.empty() ? -1.0 : relax(seeds);
             rollback(mark);
-            const double value = std::min(q, kPlenty) - ways[k].cost;
-            if (q > 0.0 && q >= std::min(kAccept, before) && value > top) {
-                top = value;
-                best = static_cast<int>(k);
+            if (q > 0.0 && q >= std::min(kAccept, before)) {
+                sound.emplace_back(ways[k].cost - std::min(q, kPlenty), static_cast<int>(k));
             }
         }
-        if (best >= 0) {
+        std::sort(sound.begin(), sound.end());
+        for (const auto& [value, k] : sound) {
             const std::size_t old = x_.size();
-            touched_ = make(ways[static_cast<std::size_t>(best)].step);
+            touched_ = make(ways[static_cast<std::size_t>(k)].step);
             relax(touched_);
-            commit();
+            if (pushed_through(mark)) {
+                continue;
+            }
             for (std::size_t n = old; n < x_.size(); ++n) {
                 outer_.push_back(static_cast<std::uint32_t>(n));
             }
+            commit();
+            return k;
         }
-        return best;
+        return -1;
     }
     void commit() {
+        const std::size_t known = reach_.size();
         changed_.resize(x_.size(), 0);
+        reach_.resize(x_.size(), 0.0);
+        bucket_of_.resize(x_.size());
+        std::vector<std::uint32_t> skin;
         for (const Undo& u : undo_) {
             if (u.what == Undo::kMoved || u.what == Undo::kAddedNode) {
                 changed_[u.id] = 1;
+                skin.push_back(u.id);
             } else {
                 for (const auto n : t_[u.id]) {
                     changed_[n] = 1;
+                    skin.push_back(n);
                 }
             }
+        }
+        sort_unique(skin);
+        std::vector<std::uint32_t> beside_them;
+        for (const auto n : skin) {
+            if (at_[n].on == On::kInside) {
+                continue;
+            }
+            if (n < known) {
+                take(n);
+            }
+            put(n);
+            for (const auto& f : skin_at(n)) {
+                beside_them.insert(beside_them.end(), f.begin(), f.end());
+            }
+        }
+        sort_unique(beside_them);
+        for (const auto n : beside_them) {
+            set_reach(n);
         }
         undo_.clear();
     }
@@ -1358,17 +1551,22 @@ class Holder {
     }
     [[nodiscard]] std::vector<std::uint32_t> nearest_outer(const Vec& p, std::size_t count) const {
         std::vector<std::pair<double, std::uint32_t>> all;
-        for (const auto n : outer_) {
-            const double d = (x_[n] - p).squaredNorm();
-            if (d < 9.0 * h_ * h_) {
-                all.emplace_back(d, n);
+        for (const double reach : {1.0, 3.0}) {
+            all.clear();
+            const Vec margin = Vec::Constant(reach * h_);
+            each_outer_in(p - margin, p + margin, [&](std::uint32_t n) {
+                const double d = (x_[n] - p).norm();
+                if (d <= reach * h_) {
+                    all.emplace_back(d, n);
+                }
+            });
+            if (all.size() >= count) {
+                break;
             }
         }
-        count = std::min(count, all.size());
-        std::partial_sort(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(count),
-                          all.end());
+        std::sort(all.begin(), all.end());
         std::vector<std::uint32_t> out;
-        for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t i = 0; i < std::min(count, all.size()); ++i) {
             out.push_back(all[i].second);
         }
         return out;
@@ -1447,6 +1645,11 @@ class Holder {
             }
             const auto& s = c.pts;
             for (std::size_t i = 0; i + 1 < s.size(); ++i) {
+                // Two walls of one rim are not on either side of it.
+                if (joined && !(meet(at_[a].faces, faces_of_[c.edge_of[i]]) &&
+                                meet(at_[b].faces, faces_of_[c.edge_of[i]]))) {
+                    continue;
+                }
                 const Vec d1 = q - p, d2 = s[i + 1] - s[i], r = p - s[i];
                 const double A = d1.squaredNorm(), E = d2.squaredNorm(), f = d2.dot(r);
                 const double cc = d1.dot(r), B = d1.dot(d2), den = A * E - B * B;
@@ -1733,8 +1936,20 @@ class Holder {
         if (seeds.empty()) {
             return;
         }
-        relax(seeds, 6);
-        commit();
+        for (int sweep = 0; sweep < 4; ++sweep) {
+            bool moved = false;
+            for (const auto n : seeds) {
+                fill_progress_poll();
+                const std::size_t mark = undo_.size();
+                if (star_quality(n) < kGoal && improve(n) && !pushed_through(mark)) {
+                    commit();
+                    moved = true;
+                }
+            }
+            if (!moved) {
+                break;
+            }
+        }
     }
     void measure() {
         std::vector<char> done(topo_.vertices.size(), 0);
@@ -1788,11 +2003,15 @@ class Holder {
     std::vector<std::uint32_t> patch_of_;
     std::vector<Plane> planes_;
     std::size_t bodies_ = 1;
-    std::vector<std::vector<std::uint32_t>> corner_faces_, curves_at_, curves_of_;
+    std::vector<std::vector<std::uint32_t>> corner_faces_, curves_at_, curves_of_, faces_of_;
     std::vector<Place> at_;
     std::vector<char> live_;
     std::vector<std::vector<std::uint32_t>> star_;
     std::vector<std::uint32_t> outer_, touched_;
+    std::unordered_map<Cube, std::vector<std::uint32_t>, CubeHash> buckets_;
+    std::vector<Cube> bucket_of_;
+    std::vector<double> reach_;
+    double longest_ = 0.0;
     std::vector<char> changed_; // nodes of accepted changes
     std::vector<Undo> undo_;
     SharpEdgeReport report_;

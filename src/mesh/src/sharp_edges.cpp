@@ -11,7 +11,10 @@
 #include <Eigen/Geometry>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <iterator>
 #include <limits>
@@ -20,6 +23,7 @@
 #include <set>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace polymesh::mesh {
 namespace {
@@ -2023,9 +2027,8 @@ std::size_t torn_edges(const std::vector<Tet>& tets) {
     faces.reserve(2 * tets.size());
     for (const Tet& n : tets) {
         for (const auto& f : detail::kTetFaces) {
-            const TriKey k =
-                sorted_tri_key(n[static_cast<std::size_t>(f[0])], n[static_cast<std::size_t>(f[1])],
-                               n[static_cast<std::size_t>(f[2])]);
+            const auto at = [&](int i) { return n[static_cast<std::size_t>(f[i])]; };
+            const TriKey k = sorted_tri_key(at(0), at(1), at(2));
             const auto [it, fresh] = faces.try_emplace(k, char{1});
             if (!fresh) {
                 faces.erase(it);

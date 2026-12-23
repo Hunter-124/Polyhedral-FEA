@@ -827,7 +827,9 @@ LinearSolveResult solve_elastostatics(const NodalMesh& mesh, const Material& mat
         k_system = left * t;
         f_system = t.transpose() * loads;
     } else {
-        k_system = std::move(k);
+        // Eigen 3.4 copies sparse matrices on move assignment. Transfer the
+        // assembled storage directly to avoid retaining a second copy of K.
+        k_system.swap(k);
         f_system = loads;
     }
 

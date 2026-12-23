@@ -105,6 +105,11 @@ target_link_libraries(polymesh_tests
             Catch2::Catch2WithMain polymesh_warnings
 )
 
+# Reuse the common test headers on MSVC. Keep product targets independent.
+if(MSVC)
+    target_precompile_headers(polymesh_tests PRIVATE <Eigen/Core> <catch2/catch_test_macros.hpp>)
+endif()
+
 # gui_testlab_data is defined in apps/gui, which only exists with
 # POLYMESH_WITH_GUI=ON; otherwise compile its single ImGui-free unit here.
 if(TARGET gui_testlab_data)

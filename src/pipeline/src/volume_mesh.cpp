@@ -2082,7 +2082,8 @@ static VolumeMeshOutput volume_mesh_impl(
                             element.nodes[3]});
         }
         const auto edges = mesh::hold_sharp_edges(*fit->cad, *fit->topo, out.mesh.nodes, tets,
-                                                  h, mirror, projection->provenance);
+                                                  h, mirror, projection->provenance, max_dof / 3,
+                                                  max_elems);
         out.mesh.elements.clear();
         for (const auto& tet : tets) {
             out.mesh.elements.push_back(
@@ -2093,7 +2094,10 @@ static VolumeMeshOutput volume_mesh_impl(
             " | sharp_edges corners={} moved={} split={} swapped={} corners_left={} "
             "length_left={:.3g} m minQ={:.3f}{}",
             edges.corners, edges.moved, edges.split, edges.swapped, edges.corners_left,
-            edges.length_left, edges.q_min, edges.reverted ? " REVERTED" : "");
+            edges.length_left, edges.q_min,
+            edges.reverted  ? " REVERTED"
+            : edges.skipped ? " SKIPPED (inverted cells)"
+                            : "");
     }
 
     // Ship gate (ADR-0035): the cells that leave this function are measured

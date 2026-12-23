@@ -34,16 +34,19 @@ struct SharpEdgeReport {
     std::size_t corners_left = 0; ///< CAD corners still without a node
     double length_left = 0.0;     ///< length of CAD edge that no outer mesh edge follows
     double q_min = 0.0;           ///< smallest shape quality among the cells it touched
+    bool skipped = false;         ///< the mesh had inverted cells, nothing was tried
     bool reverted = false;        ///< the result was not a sound skin, nothing was changed
 };
 
 /// `tets` is a conforming tetrahedral mesh of `cad`; every length is in metres and `h` is
 /// the bulk element size. A mesh that is symmetric about the planes of `mirror` stays so.
 /// `owners`, when given, gets the CAD entity of the nodes it placed.
+/// It adds no node or cell beyond `max_nodes` and `max_tets` (0: no limit).
 SharpEdgeReport hold_sharp_edges(const geom::CadModel& cad, const geom::CadTopology& topo,
                                  std::vector<Eigen::Vector3d>& nodes,
                                  std::vector<std::array<std::uint32_t, 4>>& tets, double h,
                                  const MirrorFrame* mirror = nullptr,
-                                 std::vector<BoundarySupport>* owners = nullptr);
+                                 std::vector<BoundarySupport>* owners = nullptr,
+                                 std::size_t max_nodes = 0, std::size_t max_tets = 0);
 
 } // namespace polymesh::mesh

@@ -12,6 +12,8 @@
 #include <Eigen/Core>
 
 #include <cstddef>
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -20,19 +22,55 @@ namespace polymesh::mesh {
 
 struct CartesianGrid {
     Eigen::Vector3d origin = Eigen::Vector3d::Zero();
-    Eigen::Vector3d cell = Eigen::Vector3d::Ones(); // dx, dy, dz (may be anisotropic)
+    /// dx, dy, dz (may be anisotropic); the largest step of an axis that has `lines`.
+    Eigen::Vector3d cell = Eigen::Vector3d::Ones();
     int nx = 0;
     int ny = 0;
     int nz = 0;
+    /// Positions of the n + 1 lattice planes of an axis whose steps differ, else empty.
+    std::array<std::vector<double>, 3> lines{};
+
+    [[nodiscard]] double line(int axis, int i) const {
+        const auto& at = lines[static_cast<std::size_t>(axis)];
+        return at.empty() ? origin[axis] + static_cast<double>(i) * cell[axis]
+                          : at[static_cast<std::size_t>(i)];
+    }
+
+    /// Centre of step `i` of an axis.
+    [[nodiscard]] double middle(int axis, int i) const {
+        return lines[static_cast<std::size_t>(axis)].empty()
+                   ? origin[axis] + (static_cast<double>(i) + 0.5) * cell[axis]
+                   : 0.5 * (line(axis, i) + line(axis, i + 1));
+    }
+
+    /// Position `x` counted in steps from the origin; the fraction is the place in the step.
+    [[nodiscard]] double steps(int axis, double x) const {
+        const auto& at = lines[static_cast<std::size_t>(axis)];
+        if (at.empty()) {
+            return (x - origin[axis]) / cell[axis];
+        }
+        const auto above = std::upper_bound(at.begin() + 1, at.end() - 1, x);
+        const auto i = above - at.begin() - 1;
+        return static_cast<double>(i) + (x - *(above - 1)) / (*above - *(above - 1));
+    }
+
+    [[nodiscard]] double cell_volume(int i, int j, int k) const {
+        const int at[3] = {i, j, k};
+        double volume = 1.0;
+        for (int a = 0; a < 3; ++a) {
+            volume *= lines[static_cast<std::size_t>(a)].empty()
+                          ? cell[a]
+                          : line(a, at[a] + 1) - line(a, at[a]);
+        }
+        return volume;
+    }
 
     [[nodiscard]] Eigen::Vector3d node(int i, int j, int k) const {
-        return {origin[0] + static_cast<double>(i) * cell[0],
-                origin[1] + static_cast<double>(j) * cell[1],
-                origin[2] + static_cast<double>(k) * cell[2]};
+        return {line(0, i), line(1, j), line(2, k)};
     }
 
     [[nodiscard]] Eigen::Vector3d cell_center(int i, int j, int k) const {
-        return node(i, j, k) + 0.5 * cell;
+        return {middle(0, i), middle(1, j), middle(2, k)};
     }
 
     [[nodiscard]] std::size_t index(int i, int j, int k) const {
@@ -93,6 +131,14 @@ CartesianGrid make_bbox_grid(const Eigen::Vector3d& bbox_min, const Eigen::Vecto
 CartesianGrid make_bbox_grid_even(const Eigen::Vector3d& bbox_min,
                                   const Eigen::Vector3d& bbox_max, double h, int min_cells = 2,
                                   long max_cells = kDefaultMaxGridCells);
+
+/// `grid`, with its planes moved onto the flat faces of `surface` that lie across an axis.
+/// Each stretch between two such faces is divided evenly into steps no longer than the
+/// grid's own. An evenly spaced lattice misses inner faces unless its step happens to
+/// divide their distance, and then cuts dents into the corners there. Axes whose faces
+/// are all met already are left alone. The cell counts stay even and within `max_cells`.
+CartesianGrid grid_on_faces(const geom::TriSurface& surface, CartesianGrid grid,
+                            long max_cells = kDefaultMaxGridCells);
 
 /// Even-odd inside test with Z-axis rays. Shared triangle edges (same z within
 /// eps) count once so coplanar face diagonals do not flip parity.

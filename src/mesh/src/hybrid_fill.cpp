@@ -199,10 +199,7 @@ build_graded_lattice(const geom::TriSurface& surface, const Eigen::Vector3d& bbo
                         continue;
                     }
                     const Eigen::Vector3d centroid =
-                        grid.origin +
-                        Eigen::Vector3d{(static_cast<double>(i) + 0.5) * grid.cell[0],
-                                        (static_cast<double>(j) + 0.5) * grid.cell[1],
-                                        (static_cast<double>(k) + 0.5) * grid.cell[2]};
+                        grid.cell_center(i, j, k);
                     double requested = size_field(centroid);
                     if (!(requested > 0.0) || !std::isfinite(requested)) {
                         requested = h_floor;
@@ -428,10 +425,9 @@ build_graded_lattice(const geom::TriSurface& surface, const Eigen::Vector3d& bbo
     }
 
     const auto cell_of_point = [&](const Eigen::Vector3d& p) -> int {
-        const Eigen::Vector3d local = p - grid.origin;
-        int i = static_cast<int>(std::floor(local[0] / grid.cell[0]));
-        int j = static_cast<int>(std::floor(local[1] / grid.cell[1]));
-        int k = static_cast<int>(std::floor(local[2] / grid.cell[2]));
+        int i = static_cast<int>(std::floor(grid.steps(0, p[0])));
+        int j = static_cast<int>(std::floor(grid.steps(1, p[1])));
+        int k = static_cast<int>(std::floor(grid.steps(2, p[2])));
         i = std::clamp(i, 0, nx - 1);
         j = std::clamp(j, 0, ny - 1);
         k = std::clamp(k, 0, nz - 1);
@@ -598,7 +594,9 @@ void carve_void_children(GradedFillState& s,
             const Eigen::Vector3d centroid =
                 0.25 * (out.mesh.nodes[tet[0]] + out.mesh.nodes[tet[1]] +
                         out.mesh.nodes[tet[2]] + out.mesh.nodes[tet[3]]);
-            const Eigen::Vector3d lattice = (centroid - grid.origin).cwiseQuotient(grid.cell);
+            const Eigen::Vector3d lattice{
+                grid.steps(0, centroid[0]), grid.steps(1, centroid[1]),
+                grid.steps(2, centroid[2])};
             const int i = std::clamp(static_cast<int>(std::floor(lattice.x())), 0, nx - 1);
             const int j = std::clamp(static_cast<int>(std::floor(lattice.y())), 0, ny - 1);
             const int k = std::clamp(static_cast<int>(std::floor(lattice.z())), 0, nz - 1);

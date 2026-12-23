@@ -220,6 +220,90 @@ TEST_CASE("make_bbox_grid_even respects max_cells budget") {
     REQUIRE(g.nx >= 2);
 }
 
+namespace {
+
+/// An L: legs `leg` thick on a 60 x 50 outline, 20 deep.
+polymesh::geom::TriSurface angle(double leg) {
+    polymesh::geom::TriSurface s;
+    const double outline[6][2] = {{0, 0}, {60, 0}, {60, leg}, {leg, leg}, {leg, 50}, {0, 50}};
+    for (const double z : {0.0, 20.0}) {
+        for (const auto& p : outline) {
+            s.vertices.push_back({p[0], p[1], z});
+        }
+    }
+    const std::uint32_t caps[4][3] = {{0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 5}};
+    for (const auto& t : caps) {
+        s.triangles.push_back({t[0], t[2], t[1]});
+        s.triangles.push_back({t[0] + 6, t[1] + 6, t[2] + 6});
+    }
+    for (std::uint32_t i = 0; i < 6; ++i) {
+        const std::uint32_t j = (i + 1) % 6;
+        s.triangles.push_back({i, j, j + 6});
+        s.triangles.push_back({i, j + 6, i + 6});
+    }
+    return s;
+}
+
+double volume(const TetFillOutput& mesh) {
+    double sum = 0.0;
+    for (const auto& t : mesh.tets) {
+        const Eigen::Vector3d& o = mesh.nodes[t[0]];
+        sum += (mesh.nodes[t[1]] - o).cross(mesh.nodes[t[2]] - o).dot(mesh.nodes[t[3]] - o) / 6.0;
+    }
+    return sum;
+}
+
+} // namespace
+
+TEST_CASE("grid planes lie on the flat faces of the part") {
+    const auto s = angle(10.0);
+    // A step of 3 fits the outline but misses the inner faces at 10.
+    const auto even = make_bbox_grid_even({0, 0, 0}, {60, 50, 20}, 3.0);
+    const auto grid = grid_on_faces(s, even);
+    for (int axis = 0; axis < 2; ++axis) {
+        CAPTURE(axis);
+        const int n = axis == 0 ? grid.nx : grid.ny;
+        REQUIRE(n % 2 == 0);
+        double nearest = 1.0;
+        for (int i = 0; i <= n; ++i) {
+            nearest = std::min(nearest, std::abs(grid.line(axis, i) - 10.0));
+            if (i > 0) {
+                const double step = grid.line(axis, i) - grid.line(axis, i - 1);
+                CHECK(step > 0.0);
+                CHECK(step <= even.cell[axis] * (1.0 + 1e-9));
+                // The middle of a step is found in that step.
+                CHECK(std::abs(grid.steps(axis, grid.middle(axis, i - 1)) - (i - 0.5)) < 1e-12);
+            }
+        }
+        CHECK(nearest < 1e-12);
+    }
+    CHECK(grid.lines[2].empty()); // no inner face across z
+    CHECK(grid.cell_count() <= kDefaultMaxGridCells);
+
+    // The cell budget still holds.
+    CHECK(grid_on_faces(s, even, even.cell_count()).cell_count() <= even.cell_count());
+
+    // Nothing changes where the even grid meets the faces already.
+    const auto fits = make_bbox_grid_even({0, 0, 0}, {60, 50, 20}, 5.0);
+    const auto same = grid_on_faces(s, fits);
+    CHECK(same.lines[0].empty());
+    CHECK(same.lines[1].empty());
+    CHECK(same.nx == fits.nx);
+}
+
+TEST_CASE("graded fill keeps the inner corner of an L at any size") {
+    for (const double leg : {10.0, 11.3}) {
+        for (const double h : {6.0, 5.0, 4.0, 3.0, 2.3}) {
+            CAPTURE(leg);
+            CAPTURE(h);
+            const auto graded = graded_tet_fill_surface(angle(leg), {0, 0, 0}, {60, 50, 20}, h);
+            check_tet_fill_geometry(graded.mesh);
+            const double exact = 20.0 * (60.0 * leg + (50.0 - leg) * leg);
+            CHECK(std::abs(volume(graded.mesh) / exact - 1.0) < 1e-9);
+        }
+    }
+}
+
 TEST_CASE("graded fill surface-snaps boundary (not pure staircase)") {
     const auto s = unit_box();
     auto graded = graded_tet_fill_surface(s, {0, 0, 0}, {1, 1, 1}, 0.25, 2);

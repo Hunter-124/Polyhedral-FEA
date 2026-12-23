@@ -2,6 +2,7 @@
 #include "mesh/grid_classify.hpp"
 #include "mesh/fill_progress.hpp"
 #include <atomic>
+#include <bit>
 #include <exception>
 #include <thread>
 
@@ -54,6 +55,20 @@ void dedupe_crossings(std::vector<double>& crossings, double zeps) {
     crossings.resize(w);
 }
 
+double inside_volume(const CartesianGrid& grid, const std::vector<bool>& inside) {
+    double volume = 0.0;
+    for (int k = 0; k < grid.nz; ++k) {
+        for (int j = 0; j < grid.ny; ++j) {
+            for (int i = 0; i < grid.nx; ++i) {
+                if (inside[grid.index(i, j, k)]) {
+                    volume += grid.cell_volume(i, j, k);
+                }
+            }
+        }
+    }
+    return volume;
+}
+
 std::vector<bool> classify_impl(const geom::TriSurface& surface, const CartesianGrid& grid,
                                 int ray_axis) {
     const int a0 = (ray_axis + 1) % 3;
@@ -94,8 +109,8 @@ std::vector<bool> classify_impl(const geom::TriSurface& surface, const Cartesian
                     return;
                 poll_observed();
             }
-            const double c0 = grid.origin[a0] + (static_cast<double>(i) + 0.5) * grid.cell[a0];
-            const double c1 = grid.origin[a1] + (static_cast<double>(j) + 0.5) * grid.cell[a1];
+            const double c0 = grid.middle(a0, i);
+            const double c1 = grid.middle(a1, j);
 
             std::vector<double> crossings;
             crossings.reserve(surface.triangles.size() / 8 + 4);
@@ -134,8 +149,7 @@ std::vector<bool> classify_impl(const geom::TriSurface& surface, const Cartesian
             dedupe_crossings(crossings, zeps);
 
             for (int k = 0; k < nk; ++k) {
-                const double cs = grid.origin[ray_axis] +
-                                  (static_cast<double>(k) + 0.5) * grid.cell[ray_axis];
+                const double cs = grid.middle(ray_axis, k);
                 const auto below = std::upper_bound(crossings.begin(), crossings.end(), cs) -
                                    crossings.begin();
                 if (below % 2 != 1) {
@@ -335,6 +349,135 @@ CartesianGrid make_bbox_grid_even(const Eigen::Vector3d& bbox_min,
     return g;
 }
 
+CartesianGrid grid_on_faces(const geom::TriSurface& surface, CartesianGrid grid,
+                            long max_cells) {
+    struct Triangle {
+        double at, area;
+        std::array<double, 4> box; // least and greatest of the two other axes
+    };
+    struct Plane {
+        double at, area;
+    };
+    const int n[3] = {grid.nx, grid.ny, grid.nz};
+    const Eigen::Vector3d end = grid.node(grid.nx, grid.ny, grid.nz);
+    const double tol = 1e-7 * (end - grid.origin).maxCoeff();
+    std::array<std::vector<double>, 3> stops; // faces to meet, box ends included
+    bool any = false;
+    for (int a = 0; a < 3; ++a) {
+        const int u = (a + 1) % 3, v = (a + 2) % 3;
+        const double h = grid.cell[a];
+        std::vector<Triangle> across;
+        for (const auto& tri : surface.triangles) {
+            const Eigen::Vector3d& A = surface.vertices[tri[0]];
+            const Eigen::Vector3d& B = surface.vertices[tri[1]];
+            const Eigen::Vector3d& C = surface.vertices[tri[2]];
+            const auto [low, high] = std::minmax({A[a], B[a], C[a]});
+            if (high - low > 0.1 * tol) {
+                continue;
+            }
+            const auto [u0, u1] = std::minmax({A[u], B[u], C[u]});
+            const auto [v0, v1] = std::minmax({A[v], B[v], C[v]});
+            across.push_back({low, 0.5 * (B - A).cross(C - A).norm(), {u0, u1, v0, v1}});
+        }
+        std::sort(across.begin(), across.end(),
+                  [](const Triangle& p, const Triangle& q) { return p.at < q.at; });
+        std::vector<Plane> planes;
+        for (std::size_t i = 0; i < across.size();) {
+            Triangle all = across[i];
+            std::size_t j = i + 1;
+            for (; j < across.size() && across[j].at - across[i].at <= tol; ++j) {
+                all.area += across[j].area;
+                all.box = {std::min(all.box[0], across[j].box[0]),
+                           std::max(all.box[1], across[j].box[1]),
+                           std::min(all.box[2], across[j].box[2]),
+                           std::max(all.box[3], across[j].box[3])};
+            }
+            i = j;
+            // A strip narrower than half a step is a facet of a curved wall or a detail
+            // below the element size.
+            if (std::min(all.box[1] - all.box[0], all.box[3] - all.box[2]) >= 0.5 * h &&
+                all.area >= 0.5 * h * h) {
+                planes.push_back({all.at, all.area});
+            }
+        }
+        // Larger faces first. One closer than kLeastStep steps to a taken one would give flat
+        // cells, so the corners there stay as the snap leaves them.
+        constexpr double kLeastStep = 0.3;
+        std::stable_sort(planes.begin(), planes.end(), [](const Plane& p, const Plane& q) {
+            return p.area > q.area * (1.0 + 1e-6);
+        });
+        auto& stop = stops[static_cast<std::size_t>(a)];
+        stop = {grid.origin[a], end[a]};
+        bool met = true;
+        for (const Plane& p : planes) {
+            if (std::any_of(stop.begin(), stop.end(),
+                            [&](double x) { return std::abs(x - p.at) < kLeastStep * h; })) {
+                continue;
+            }
+            stop.push_back(p.at);
+            const double steps = grid.steps(a, p.at);
+            met = met && std::abs(steps - std::round(steps)) * h <= tol;
+        }
+        std::sort(stop.begin(), stop.end());
+        if (met) {
+            stop.clear();
+        }
+        any = any || !met;
+    }
+    if (!any) {
+        return grid;
+    }
+    // Rounding up stretch by stretch adds cells, so the step grows until they fit.
+    for (double scale = 1.0; scale < 4.0; scale *= 1.05) {
+        CartesianGrid fitted = grid;
+        int count[3] = {n[0], n[1], n[2]};
+        for (int a = 0; a < 3; ++a) {
+            const auto& stop = stops[static_cast<std::size_t>(a)];
+            if (stop.empty()) {
+                continue;
+            }
+            const double h = scale * grid.cell[a];
+            const double centre = 0.5 * (grid.origin[a] + end[a]);
+            std::vector<int> parts;
+            std::size_t middle = 0;
+            int total = 0;
+            for (std::size_t i = 0; i + 1 < stop.size(); ++i) {
+                parts.push_back(cells_for_extent(stop[i + 1] - stop[i], h * (1.0 + 1e-9)));
+                total += parts.back();
+                if (stop[i] < centre) {
+                    middle = i;
+                }
+            }
+            // The stretch across the centre takes the extra step, so that a part that
+            // mirrors keeps a lattice that mirrors.
+            if (total % 2 != 0) {
+                ++parts[middle];
+                ++total;
+            }
+            auto& line = fitted.lines[static_cast<std::size_t>(a)];
+            line.clear();
+            double widest = 0.0;
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                const double width = (stop[i + 1] - stop[i]) / parts[i];
+                widest = std::max(widest, width);
+                for (int s = 0; s < parts[i]; ++s) {
+                    line.push_back(stop[i] + s * width);
+                }
+            }
+            line.push_back(stop.back());
+            fitted.cell[a] = widest;
+            count[a] = total;
+        }
+        fitted.nx = count[0];
+        fitted.ny = count[1];
+        fitted.nz = count[2];
+        if (fitted.cell_count() <= max_cells) {
+            return fitted;
+        }
+    }
+    return grid;
+}
+
 std::vector<bool> classify_cells_inside(const geom::TriSurface& surface,
                                         const CartesianGrid& grid) {
     return classify_impl(surface, grid, /*ray_axis=*/2);
@@ -381,14 +524,15 @@ classify_cells_feature_aware(const geom::TriSurface& surface, const Eigen::Vecto
     // Even cell counts (opt-in) put every bbox mid-plane on a lattice plane, as
     // the alternating Kuhn split in mesh/lattice_split.hpp requires.
     out.grid = even_cells
-                   ? make_bbox_grid_even(bbox_min, bbox_max, h, /*min_cells=*/2, max_cells)
+                   ? grid_on_faces(surface,
+                                   make_bbox_grid_even(bbox_min, bbox_max, h,
+                                                       /*min_cells=*/2, max_cells),
+                                   max_cells)
                    : make_bbox_grid(bbox_min, bbox_max, h, max_cells);
     fill_progress_phase("classification_coarse");
     out.inside = classify_cells_inside(surface, out.grid);
     out.surface_volume = surface_volume;
-    out.classified_volume =
-        static_cast<double>(std::count(out.inside.begin(), out.inside.end(), true)) *
-        out.grid.cell.prod();
+    out.classified_volume = inside_volume(out.grid, out.inside);
     out.relative_volume_error = relative_error(out.classified_volume);
     if (max_refinement_levels <= 0) {
         return out;
@@ -404,12 +548,21 @@ classify_cells_feature_aware(const geom::TriSurface& surface, const Eigen::Vecto
     fine.nx = 2 * out.grid.nx;
     fine.ny = 2 * out.grid.ny;
     fine.nz = 2 * out.grid.nz;
+    for (int a = 0; a < 3; ++a) {
+        const auto& coarse = out.grid.lines[static_cast<std::size_t>(a)];
+        auto& halved = fine.lines[static_cast<std::size_t>(a)];
+        for (std::size_t i = 0; i < coarse.size(); ++i) {
+            if (i > 0) {
+                halved.push_back(0.5 * (coarse[i - 1] + coarse[i]));
+            }
+            halved.push_back(coarse[i]);
+        }
+    }
     fill_progress_phase("classification_fine");
     const auto fine_inside = classify_cells_inside(surface, fine);
 
     fill_progress_phase("classification_children");
     out.child_inside_mask.assign(out.inside.size(), std::uint8_t{0});
-    std::size_t n_inside_children = 0;
     for (int k = 0; k < out.grid.nz; ++k) {
         for (int j = 0; j < out.grid.ny; ++j) {
             for (int i = 0; i < out.grid.nx; ++i) {
@@ -423,7 +576,6 @@ classify_cells_feature_aware(const geom::TriSurface& surface, const Eigen::Vecto
                             }
                             const int bit = a + 2 * b + 4 * d;
                             mask |= static_cast<std::uint8_t>(1U << bit);
-                            ++n_inside_children;
                         }
                     }
                 }
@@ -437,7 +589,7 @@ classify_cells_feature_aware(const geom::TriSurface& surface, const Eigen::Vecto
         }
     }
     out.refinement_levels = out.n_mixed_cells > 0 ? 1 : 0;
-    out.classified_volume = static_cast<double>(n_inside_children) * fine.cell.prod();
+    out.classified_volume = inside_volume(fine, fine_inside);
     out.relative_volume_error = relative_error(out.classified_volume);
     return out;
 }
@@ -447,9 +599,7 @@ CanonicalCellMap canonical_cell_map(const CartesianGrid& grid, const MirrorFrame
     if (!frame.any() || grid.cell_count() < 1) {
         return map;
     }
-    const Eigen::Vector3d extent{grid.cell[0] * static_cast<double>(grid.nx),
-                                 grid.cell[1] * static_cast<double>(grid.ny),
-                                 grid.cell[2] * static_cast<double>(grid.nz)};
+    const Eigen::Vector3d extent = grid.node(grid.nx, grid.ny, grid.nz) - grid.origin;
     const double tol = 1e-9 * extent.norm();
     const int n[3] = {grid.nx, grid.ny, grid.nz};
     bool any_axis = false;
@@ -457,6 +607,12 @@ CanonicalCellMap canonical_cell_map(const CartesianGrid& grid, const MirrorFrame
         const double mid = grid.origin[a] + 0.5 * extent[a];
         map.axis[static_cast<std::size_t>(a)] =
             frame.plane[static_cast<std::size_t>(a)] && std::abs(mid - frame.center[a]) <= tol;
+        // Planes that follow the faces have to mirror as well.
+        for (int i = 0; i <= n[a] && !grid.lines[static_cast<std::size_t>(a)].empty(); ++i) {
+            if (std::abs(grid.line(a, i) + grid.line(a, n[a] - i) - 2.0 * mid) > tol) {
+                map.axis[static_cast<std::size_t>(a)] = false;
+            }
+        }
         any_axis = any_axis || map.axis[static_cast<std::size_t>(a)];
     }
     if (!any_axis) {
@@ -518,7 +674,6 @@ void symmetrise_classification(FeatureAwareClassification& classification,
     // (1 << a). The flipped mask is already in that encoding.
     const auto mask_before = classification.child_inside_mask;
     std::size_t n_mixed = 0;
-    std::size_t n_inside_children = 0;
     for (std::size_t c = 0; c < count; ++c) {
         fill_progress_poll(c, count);
         const std::uint8_t source = mask_before[map.canonical[c]];
@@ -534,16 +689,20 @@ void symmetrise_classification(FeatureAwareClassification& classification,
         if (mask != 0 && mask != std::uint8_t{0xff}) {
             ++n_mixed;
         }
-        for (int bit = 0; bit < 8; ++bit) {
-            if ((mask & static_cast<std::uint8_t>(1U << bit)) != 0) {
-                ++n_inside_children;
-            }
-        }
     }
     classification.n_mixed_cells = n_mixed;
     classification.refinement_levels = n_mixed > 0 ? 1 : 0;
-    const double child_volume = 0.125 * classification.grid.cell.prod();
-    classification.classified_volume = static_cast<double>(n_inside_children) * child_volume;
+    const CartesianGrid& grid = classification.grid;
+    classification.classified_volume = 0.0;
+    for (int k = 0; k < grid.nz; ++k) {
+        for (int j = 0; j < grid.ny; ++j) {
+            for (int i = 0; i < grid.nx; ++i) {
+                classification.classified_volume +=
+                    0.125 * grid.cell_volume(i, j, k) *
+                    std::popcount(classification.child_inside_mask[grid.index(i, j, k)]);
+            }
+        }
+    }
     classification.relative_volume_error =
         classification.surface_volume > 0.0 && std::isfinite(classification.surface_volume)
             ? std::abs(classification.classified_volume - classification.surface_volume) /

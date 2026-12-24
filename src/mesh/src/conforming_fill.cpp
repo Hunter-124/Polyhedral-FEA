@@ -406,7 +406,7 @@ class Filler {
         double streak_least = 0.0; // the smallest size when the current run of growth began
         for (int whole_rounds = 0, edge_rounds = 0;
              whole_rounds < kMaxRounds && edge_rounds < kMaxEdgeRounds;) {
-            const int round = ++out.rounds;
+            ++out.rounds;
             size_.rebuild();
             if (size_.least() < 1e-3 * h_) {
                 out.refused = "the size fell below a thousandth of the request at " + open;

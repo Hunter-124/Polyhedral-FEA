@@ -382,6 +382,10 @@ class Filler {
             }
             fill_progress_phase("conforming_quality");
             improve();
+            if (!(worst() > 0.0) && round < kMaxRounds) {
+                refine_flat(out, open);
+                continue;
+            }
             finish(out);
             return out;
         }
@@ -1439,6 +1443,26 @@ class Filler {
             q = std::min(q, quality(t));
         }
         return q;
+    }
+    // Nodes on two parallel walls can end up in one plane by rounding, as a tetrahedron that
+    // no exchange removes. A smaller size there lays the place out anew.
+    void refine_flat(ConformingFillOutput& out, std::string& open) {
+        for (const Tet& t : tets_) {
+            if (quality(t) > 0.0) {
+                continue;
+            }
+            Vec mid = Vec::Zero();
+            double longest = 0.0;
+            for (std::size_t a = 0; a < 4; ++a) {
+                mid += 0.25 * points_[t[a]].p;
+                for (std::size_t b = a + 1; b < 4; ++b) {
+                    longest = std::max(longest, (points_[t[a]].p - points_[t[b]].p).norm());
+                }
+            }
+            open = place("a flat tetrahedron", mid);
+            size_.add(mid, kShrink * std::min(longest, size_(mid)));
+            ++out.refined_places;
+        }
     }
     // Each volume node to the volume-weighted mean of its tetrahedra's circumcentres.
     void smooth() {

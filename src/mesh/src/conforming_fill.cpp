@@ -463,6 +463,7 @@ class Filler {
             finish(out);
             return out;
         }
+        out.unsettled = true;
         out.refused = "an edge or face was still open after the last layout at " + open;
         return out;
     }

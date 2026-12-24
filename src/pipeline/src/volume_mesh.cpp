@@ -243,6 +243,9 @@ MixedConversion convert_mixed_cells(std::vector<Eigen::Vector3d> nodes,
 }
 } // namespace
 
+/// Size of the second try of the conforming fill, in the requested one.
+constexpr double kFinerFill = 0.7;
+
 /// What `volume_mesh` tells its two attempts about the conforming fill, and hears back.
 struct ConformingFill {
     std::string rejected;   ///< why its mesh failed a later check; the lattice is used then
@@ -1217,13 +1220,24 @@ static VolumeMeshOutput volume_mesh_impl(
         } else if (!model.cad || !cad_topology || cad_topology->empty() || !mesh::geogram_available()) {
             out.conforming_refused = "the part has no CAD topology to start from";
         } else {
-            auto fill = mesh::conforming_tet_fill(*model.cad, *cad_topology, model.surface, h,
+            double size = h;
+            auto fill = mesh::conforming_tet_fill(*model.cad, *cad_topology, model.surface, size,
                                                   graded_field, max_elems, fill_options);
+            // Where the first layouts leave a few places open, finer ones often settle.
+            if (fill.unsettled) {
+                const std::string first = fill.refused;
+                size = kFinerFill * h;
+                fill = mesh::conforming_tet_fill(*model.cad, *cad_topology, model.surface, size,
+                                                 graded_field, max_elems, fill_options);
+                if (!fill.ok) {
+                    fill.refused = first + std::format("; at {:.4g} m: ", size) + fill.refused;
+                }
+            }
             out.conforming = fill.ok;
             conforming_fill.delivered = fill.ok;
             out.conforming_refused = fill.refused;
             if (fill.ok) {
-                fill_h = h;
+                fill_h = size;
                 out.absorbed_faces = fill.absorbed_faces;
                 out.mesh.nodes = std::move(fill.nodes);
                 out.mesh.elements.reserve(fill.tets.size());
@@ -1235,11 +1249,11 @@ static VolumeMeshOutput volume_mesh_impl(
                 out.mesher_note = std::format(
                     "conforming tet fill: {} tets, h={:.4g} m, smallest size {:.4g} m, "
                     "{} rounds, {} places refined, minQ={:.3f}",
-                    out.mesh.elements.size(), h, fill.h_min, fill.rounds, fill.refined_places,
+                    out.mesh.elements.size(), size, fill.h_min, fill.rounds, fill.refined_places,
                     fill.q_min);
                 if (!fill.absorbed_faces.empty()) {
                     out.mesher_note += std::format(", {} faces left out as steps under {:.3g} m",
-                                                   fill.absorbed_faces.size(), 0.05 * h);
+                                                   fill.absorbed_faces.size(), 0.05 * size);
                 }
             }
         }

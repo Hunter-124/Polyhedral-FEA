@@ -29,6 +29,7 @@ namespace polymesh::mesh {
 struct ConformingFillOutput {
     bool ok = false;
     std::string refused; ///< why there is no mesh, when `ok` is false
+    bool unsettled = false; ///< refused with places still open; another size may settle
     std::vector<Eigen::Vector3d> nodes;
     std::vector<std::array<std::uint32_t, 4>> tets;
     /// CAD entity every node lies on; kUnknown for nodes inside the part.

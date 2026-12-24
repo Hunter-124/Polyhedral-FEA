@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "mesh/surface_project.hpp"
+#include "geom/cell_search.hpp"
 #include "mesh/cell_validity.hpp"
 #include "mesh/fill_progress.hpp"
 #include "mesh/parallel_progress.hpp"
@@ -170,25 +171,9 @@ struct SurfaceGrid {
                     }
                 }
             }
-            if (std::isfinite(best.distance)) {
-                // Lower bound to any unvisited bin: distance to shell outside r.
-                // Conservative: cell diagonal * (r+0.5) approx; stop if best is
-                // closer than the nearest unexplored cell face.
-                const double cell_diag = cell.norm();
-                if (best.distance <= (static_cast<double>(r) + 0.5) * cell_diag * 0.5 ||
-                    r >= 2) {
-                    // After a few shells, also do a small safety ring once more then stop
-                    // if distance is finite. For correctness under AABB over-approx,
-                    // expand until best.distance^2 cannot beat next shell.
-                    const double next_lb =
-                        static_cast<double>(r) * std::min({cell[0], cell[1], cell[2]});
-                    if (r > 0 && best.distance <= next_lb) {
-                        break;
-                    }
-                    if (r >= 4 && best.distance < cell_diag) {
-                        break;
-                    }
-                }
+            if (best.distance <= geom::distance_outside(p, origin, cell, {nx, ny, nz},
+                                                        {i0, j0, k0}, {i1, j1, k1})) {
+                break;
             }
         }
 
@@ -202,18 +187,21 @@ struct SurfaceGrid {
     }
 };
 
-// Thread-local cache: rebuild when surface pointer / triangle count changes.
+// One grid per thread, kept while the thread asks about the same surface. The address cannot
+// tell: a part that was resized and meshed again is often in the same place, as large as
+// before.
 const SurfaceGrid& grid_for(const geom::TriSurface& surface) {
-    thread_local const geom::TriSurface* cached_ptr = nullptr;
-    thread_local std::size_t cached_ntri = 0;
-    thread_local std::size_t cached_nv = 0;
+    thread_local std::uint64_t stamp = 0; // no surface has it
+    thread_local std::size_t ntri = 0;
+    thread_local std::size_t nv = 0;
     thread_local SurfaceGrid cached;
-    if (cached_ptr != &surface || cached_ntri != surface.triangles.size() ||
-        cached_nv != surface.vertices.size()) {
+    if (stamp != surface.stamp.value() || ntri != surface.triangles.size() ||
+        nv != surface.vertices.size()) {
+        stamp = 0; // a cancelled build leaves nothing behind
         cached.build(surface);
-        cached_ptr = &surface;
-        cached_ntri = surface.triangles.size();
-        cached_nv = surface.vertices.size();
+        stamp = surface.stamp.value();
+        ntri = surface.triangles.size();
+        nv = surface.vertices.size();
     }
     return cached;
 }
@@ -243,9 +231,6 @@ ClosestPoint closest_on_surface(const geom::TriSurface& surface, const Eigen::Ve
     if (surface.triangles.size() < 32) {
         return closest_on_surface_brute(surface, p);
     }
-    // Grid hash; for absolute correctness on rare hash misses, compare is not
-    // needed when the expanding-shell termination is conservative. If the grid
-    // is empty, brute force.
     const auto& g = grid_for(surface);
     if (g.bins.empty()) {
         return closest_on_surface_brute(surface, p);
@@ -490,6 +475,8 @@ snap_boundary_nodes(const geom::TriSurface& surface, std::vector<Eigen::Vector3d
     // in order, exactly as the serial loop did. A repeated node would see its
     // own earlier move within a pass, so such a list stays serial.
     const bool exact_oracle = projection != nullptr && projection->target;
+    const geom::FeatureIndex features(
+        surface, exact_oracle ? std::span<const geom::SharpEdge>{} : feature_edges);
     bool parallel_targets = exact_oracle;
     if (parallel_targets) {
         std::vector<std::uint32_t> sorted(boundary_nodes.begin(), boundary_nodes.end());
@@ -555,7 +542,7 @@ snap_boundary_nodes(const geom::TriSurface& surface, std::vector<Eigen::Vector3d
                 const Eigen::Vector3d q = mirror_fold(mirror, p);
                 const auto cp = closest_on_surface(surface, q);
                 if (!feature_edges.empty()) {
-                    const auto cf = geom::closest_on_features(q, surface, feature_edges);
+                    const auto cf = features.closest(q);
                     if (std::isfinite(cf.distance) && cf.distance > 1e-15 &&
                         cf.distance <= edge_prefer_r &&
                         cf.distance <= cp.distance + 0.08 * h) {
@@ -1234,6 +1221,8 @@ smooth_boundary_nodes(const geom::TriSurface& surface, std::vector<Eigen::Vector
         }
     }
     const bool exact_owners = projection != nullptr && projection->target;
+    const geom::FeatureIndex features(
+        surface, exact_owners ? std::span<const geom::SharpEdge>{} : feature_edges);
     // nbr_ids are distinct map keys and an exact owner depends only on its own
     // node, so classification and the Jacobi targets below resolve in parallel.
     std::vector<std::optional<BoundaryTarget>> classified;
@@ -1258,9 +1247,7 @@ smooth_boundary_nodes(const geom::TriSurface& surface, std::vector<Eigen::Vector
                 }
             }
         } else if (!feature_edges.empty()) {
-            const double df = geom::closest_on_features(mirror_fold(mirror, nodes[ni]),
-                                                        surface, feature_edges)
-                                  .distance;
+            const double df = features.closest(mirror_fold(mirror, nodes[ni])).distance;
             if (df <= on_crease_r) {
                 k = Kind::kCrease;
             } else if (df <= crease_guard_r) {
@@ -1387,8 +1374,7 @@ smooth_boundary_nodes(const geom::TriSurface& surface, std::vector<Eigen::Vector
                 }
                 p = target->point;
             } else if (k == Kind::kCrease) {
-                const auto cf =
-                    geom::closest_on_features(mirror_fold(mirror, p), surface, feature_edges);
+                const auto cf = features.closest(mirror_fold(mirror, p));
                 if (!std::isfinite(cf.distance)) {
                     return std::nullopt;
                 }

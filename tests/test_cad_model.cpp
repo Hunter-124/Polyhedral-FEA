@@ -101,6 +101,28 @@ TEST_CASE("project_point_on_surface unit cube face + normal when OCC enabled") {
     CHECK(r->normal.z() == Catch::Approx(1.0).margin(0.15));
 }
 
+TEST_CASE("projection follows the part when another takes its place") {
+    if (!occ_enabled()) {
+        SKIP("OpenCASCADE not enabled (POLYMESH_WITH_OCC=OFF)");
+    }
+    // Both blocks fill the same box, and the second is often at the address the first had.
+    // One has a slot in the middle of its top, the other has none.
+    std::optional<CadModel> part;
+    for (int round = 0; round < 10; ++round) {
+        for (const bool slot : {false, true}) {
+            part.reset();
+            part.emplace(CadModel::load_step(slot
+                                                 ? "tests/fixtures/conforming/slot_1mm.step"
+                                                 : "tests/fixtures/conforming/filleted.step"));
+            const Eigen::Vector3d above(0.0, 0.0, 6.0); // the top is at 5
+            const auto r = polymesh::geom::project_point_on_surface(*part, above);
+            REQUIRE(r.has_value());
+            CAPTURE(round, slot, r->distance);
+            CHECK((r->distance > 1.05) == slot);
+        }
+    }
+}
+
 TEST_CASE("project_point_on_surface cylinder lateral wall when OCC enabled") {
     if (!occ_enabled()) {
         SKIP("OpenCASCADE not enabled (POLYMESH_WITH_OCC=OFF)");

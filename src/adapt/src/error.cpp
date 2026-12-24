@@ -87,7 +87,7 @@ std::vector<std::size_t> mark_smooth(const std::vector<double>& element_eta, dou
 }
 
 double FeatureGradedSizing::size_at(const Eigen::Vector3d& point) const {
-    const double d = geom::distance_to_features(point, *surface_, edges_);
+    const double d = features_.closest(point).distance;
     if (!std::isfinite(d)) {
         return h_max_;
     }

@@ -46,16 +46,15 @@ class FeatureGradedSizing final : public SizingField {
   public:
     /// @param h_min,h_max Edge lengths, metres. @param alpha Dimensionless scale on
     /// \(d_{\mathrm{feat}}\).
-    FeatureGradedSizing(const geom::TriSurface& surface, std::vector<geom::SharpEdge> edges,
-                        double h_min, double h_max, double alpha = 0.35)
-        : surface_(&surface), edges_(std::move(edges)), h_min_(h_min), h_max_(h_max),
-          alpha_(alpha) {}
+    FeatureGradedSizing(const geom::TriSurface& surface,
+                        const std::vector<geom::SharpEdge>& edges, double h_min, double h_max,
+                        double alpha = 0.35)
+        : features_(surface, edges), h_min_(h_min), h_max_(h_max), alpha_(alpha) {}
 
     double size_at(const Eigen::Vector3d& point) const override;
 
   private:
-    const geom::TriSurface* surface_;
-    std::vector<geom::SharpEdge> edges_;
+    geom::FeatureIndex features_;
     double h_min_; // m
     double h_max_; // m
     double alpha_;

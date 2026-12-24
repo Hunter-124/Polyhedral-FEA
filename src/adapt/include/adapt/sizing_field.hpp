@@ -61,7 +61,7 @@ class FeatureSizing final : public SizingField {
     DistanceFn dist_;
 };
 
-/// Feature sizing using `geom::distance_to_features` on the given sharp edges.
+/// Feature sizing by distance to the given sharp edges.
 /// @param h_min,h_max,blend_distance Lengths in metres (see FeatureSizing).
 std::unique_ptr<SizingField> make_feature_sizing(double h_min, double h_max,
                                                  double blend_distance,
@@ -85,7 +85,7 @@ class GeometrySizing final : public SizingField {
     ///        ≈ quarter radius-of-curvature per element.
     /// @param thickness_fraction Target h ≈ fraction × local thickness; default 0.35.
     GeometrySizing(double h_min, double h_max, double blend_distance, geom::TriSurface surface,
-                   std::vector<geom::SharpEdge> edges, double curvature_fraction = 0.25,
+                   const std::vector<geom::SharpEdge>& edges, double curvature_fraction = 0.25,
                    double thickness_fraction = 0.35);
 
     double size_at(const Eigen::Vector3d& point) const override;
@@ -97,7 +97,7 @@ class GeometrySizing final : public SizingField {
     double curv_frac_ = 0.25;
     double thick_frac_ = 0.35;
     geom::TriSurface surface_;
-    std::vector<geom::SharpEdge> edges_;
+    geom::FeatureIndex features_;
     std::vector<double> kappa_;     // 1/m per vertex
     std::vector<double> thickness_; // m per vertex
 };

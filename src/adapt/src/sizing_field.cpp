@@ -43,18 +43,20 @@ std::unique_ptr<SizingField> make_feature_sizing(double h_min, double h_max,
                                                  double blend_distance,
                                                  const geom::TriSurface& surface,
                                                  const std::vector<geom::SharpEdge>& edges) {
-    // Capture surface/edges by value into the distance lambda so the field is self-contained.
     return std::make_unique<FeatureSizing>(
-        h_min, h_max, blend_distance, [surface, edges](const Eigen::Vector3d& p) {
-            return geom::distance_to_features(p, surface, edges);
+        h_min, h_max, blend_distance,
+        [features = geom::FeatureIndex(surface, edges)](const Eigen::Vector3d& p) {
+            return features.closest(p).distance;
         });
 }
 
 GeometrySizing::GeometrySizing(double h_min, double h_max, double blend_distance,
-                               geom::TriSurface surface, std::vector<geom::SharpEdge> edges,
+                               geom::TriSurface surface,
+                               const std::vector<geom::SharpEdge>& edges,
                                double curvature_fraction, double thickness_fraction)
     : h_min_(h_min), h_max_(h_max), blend_(blend_distance), curv_frac_(curvature_fraction),
-      thick_frac_(thickness_fraction), surface_(std::move(surface)), edges_(std::move(edges)) {
+      thick_frac_(thickness_fraction), surface_(std::move(surface)),
+      features_(surface_, edges) {
     if (!(h_min_ > 0.0) || !(h_max_ >= h_min_) || !(blend_ > 0.0)) {
         throw std::invalid_argument(
             "GeometrySizing: need 0 < h_min <= h_max and blend_distance > 0");
@@ -93,8 +95,8 @@ double GeometrySizing::size_at(const Eigen::Vector3d& point) const {
     double h = blend_to_max(h_local, h_max_, d_surf, blend_);
 
     // Sharp-edge crease field (independent distance-to-edge blend).
-    if (!edges_.empty()) {
-        const double d_feat = geom::distance_to_features(point, surface_, edges_);
+    if (!features_.empty()) {
+        const double d_feat = features_.closest(point).distance;
         h = std::min(h, blend_to_max(h_min_, h_max_, d_feat, blend_));
     }
 

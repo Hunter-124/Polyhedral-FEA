@@ -204,13 +204,14 @@ void place_shell_apexes(MixedFillOutput& out, const std::vector<FanSpan>& fan_sp
         // total travel is capped at 1.25h.
         const double travel_cap = 1.25 * h_cell;
         const double edge_prefer_r = 0.55 * h_cell;
+        const geom::FeatureIndex rims(surface, features);
         std::map<std::uint32_t, Eigen::Vector3d> predicted;
         for (const auto g : bnode_set) {
             const Eigen::Vector3d& p = out.nodes[g];
             const auto cp = closest_on_surface(surface, p);
             Eigen::Vector3d target = cp.point;
             if (!features.empty()) {
-                const auto cf = geom::closest_on_features(p, surface, features);
+                const auto cf = rims.closest(p);
                 if (std::isfinite(cf.distance) && cf.distance > 1e-15 &&
                     cf.distance <= edge_prefer_r &&
                     cf.distance <= cp.distance + 0.08 * h_cell) {

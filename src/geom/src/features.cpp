@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "geom/features.hpp"
 
+#include "geom/cell_search.hpp"
 #include "tri_normal.hpp"
 
 #include <Eigen/Geometry>
@@ -14,179 +15,108 @@
 #include <vector>
 
 namespace polymesh::geom {
-namespace {
 
-// Uniform grid over sharp-edge AABBs for accelerated closest-feature queries
-// (mirrors mesh::SurfaceGrid). A real CAD part has ~10^4 sharp edges; brute
-// force per boundary node dominates snap/smooth without this.
-struct EdgeGrid {
-    Eigen::Vector3d origin = Eigen::Vector3d::Zero();
-    Eigen::Vector3d cell = Eigen::Vector3d::Ones();
-    int nx = 1, ny = 1, nz = 1;
-    std::vector<std::vector<std::size_t>> bins;
-
-    int flat(int i, int j, int k) const { return (k * ny + j) * nx + i; }
-
-    void build(const TriSurface& surface, std::span<const SharpEdge> edges) {
-        bins.clear();
-        if (edges.empty() || surface.vertices.empty()) {
-            return;
+FeatureIndex::FeatureIndex(const TriSurface& surface, std::span<const SharpEdge> edges) {
+    segments_.reserve(edges.size());
+    for (const auto& e : edges) {
+        if (e.v0 < surface.vertices.size() && e.v1 < surface.vertices.size()) {
+            segments_.emplace_back(surface.vertices[e.v0], surface.vertices[e.v1]);
         }
-        Eigen::Vector3d bmin = surface.vertices[0];
-        Eigen::Vector3d bmax = surface.vertices[0];
-        bool any = false;
-        for (const auto& e : edges) {
-            if (e.v0 >= surface.vertices.size() || e.v1 >= surface.vertices.size()) {
-                continue;
-            }
-            bmin = bmin.cwiseMin(surface.vertices[e.v0]).cwiseMin(surface.vertices[e.v1]);
-            bmax = bmax.cwiseMax(surface.vertices[e.v0]).cwiseMax(surface.vertices[e.v1]);
-            any = true;
-        }
-        if (!any) {
-            return;
-        }
-        const Eigen::Vector3d extent =
-            (bmax - bmin).cwiseMax(Eigen::Vector3d::Constant(1e-12));
-        const double pad = 1e-6 * extent.norm() + 1e-12;
-        bmin.array() -= pad;
-        bmax.array() += pad;
-        const double ne_d = static_cast<double>(std::max<std::size_t>(1, edges.size() / 4));
-        const int res = std::clamp(static_cast<int>(std::cbrt(ne_d)), 4, 64);
-        nx = ny = nz = res;
-        origin = bmin;
-        cell = (bmax - bmin)
-                   .cwiseQuotient(Eigen::Vector3d(nx, ny, nz))
-                   .cwiseMax(Eigen::Vector3d::Constant(1e-30));
-        bins.assign(static_cast<std::size_t>(nx * ny * nz), {});
-        for (std::size_t idx = 0; idx < edges.size(); ++idx) {
-            const auto& e = edges[idx];
-            if (e.v0 >= surface.vertices.size() || e.v1 >= surface.vertices.size()) {
-                continue;
-            }
-            const Eigen::Vector3d& A = surface.vertices[e.v0];
-            const Eigen::Vector3d& B = surface.vertices[e.v1];
-            const Eigen::Vector3d lomin = (A.cwiseMin(B) - origin).cwiseQuotient(cell);
-            const Eigen::Vector3d lomax = (A.cwiseMax(B) - origin).cwiseQuotient(cell);
-            const int i0 = std::clamp(static_cast<int>(std::floor(lomin[0])), 0, nx - 1);
-            const int j0 = std::clamp(static_cast<int>(std::floor(lomin[1])), 0, ny - 1);
-            const int k0 = std::clamp(static_cast<int>(std::floor(lomin[2])), 0, nz - 1);
-            const int i1 = std::clamp(static_cast<int>(std::floor(lomax[0])), 0, nx - 1);
-            const int j1 = std::clamp(static_cast<int>(std::floor(lomax[1])), 0, ny - 1);
-            const int k1 = std::clamp(static_cast<int>(std::floor(lomax[2])), 0, nz - 1);
-            for (int k = k0; k <= k1; ++k) {
-                for (int j = j0; j <= j1; ++j) {
-                    for (int i = i0; i <= i1; ++i) {
-                        bins[static_cast<std::size_t>(flat(i, j, k))].push_back(idx);
-                    }
+    }
+    if (segments_.size() < 32) {
+        return;
+    }
+    Eigen::Vector3d bmin = segments_.front().first;
+    Eigen::Vector3d bmax = bmin;
+    for (const auto& [a, b] : segments_) {
+        bmin = bmin.cwiseMin(a).cwiseMin(b);
+        bmax = bmax.cwiseMax(a).cwiseMax(b);
+    }
+    const Eigen::Vector3d extent = (bmax - bmin).cwiseMax(Eigen::Vector3d::Constant(1e-12));
+    const double pad = 1e-6 * extent.norm() + 1e-12;
+    bmin.array() -= pad;
+    bmax.array() += pad;
+    n_ = std::clamp(static_cast<int>(std::cbrt(static_cast<double>(segments_.size() / 4))), 4,
+                    64);
+    origin_ = bmin;
+    cell_ = ((bmax - bmin) / n_).cwiseMax(Eigen::Vector3d::Constant(1e-30));
+    bins_.resize(static_cast<std::size_t>(n_ * n_ * n_));
+    const auto cell_at = [&](const Eigen::Vector3d& p) {
+        return Eigen::Vector3i((p - origin_)
+                                   .cwiseQuotient(cell_)
+                                   .array()
+                                   .floor()
+                                   .cwiseMax(0.0)
+                                   .cwiseMin(n_ - 1.0)
+                                   .cast<int>());
+    };
+    for (std::size_t s = 0; s < segments_.size(); ++s) {
+        const auto& [a, b] = segments_[s];
+        const Eigen::Vector3i lo = cell_at(a.cwiseMin(b)), hi = cell_at(a.cwiseMax(b));
+        for (int k = lo[2]; k <= hi[2]; ++k) {
+            for (int j = lo[1]; j <= hi[1]; ++j) {
+                for (int i = lo[0]; i <= hi[0]; ++i) {
+                    bins_[static_cast<std::size_t>((k * n_ + j) * n_ + i)].push_back(s);
                 }
             }
         }
     }
+}
 
-    ClosestOnFeature query(const TriSurface& surface, std::span<const SharpEdge> edges,
-                           const Eigen::Vector3d& p) const {
-        ClosestOnFeature best;
-        if (bins.empty()) {
-            return best;
-        }
-        auto consider = [&](std::size_t idx) {
-            const auto& e = edges[idx];
-            const Eigen::Vector3d& a = surface.vertices[e.v0];
-            const Eigen::Vector3d& b = surface.vertices[e.v1];
-            const Eigen::Vector3d ab = b - a;
-            const double denom = ab.squaredNorm();
-            Eigen::Vector3d q = a;
-            if (denom > 0.0) {
-                const double t = std::clamp((p - a).dot(ab) / denom, 0.0, 1.0);
-                q = a + t * ab;
-            }
-            const double d = (p - q).norm();
-            if (d < best.distance) {
-                best.distance = d;
-                best.point = q;
-            }
-        };
-        const Eigen::Vector3d local = (p - origin).cwiseQuotient(cell);
-        const int ic = std::clamp(static_cast<int>(std::floor(local[0])), 0, nx - 1);
-        const int jc = std::clamp(static_cast<int>(std::floor(local[1])), 0, ny - 1);
-        const int kc = std::clamp(static_cast<int>(std::floor(local[2])), 0, nz - 1);
-        const int max_r = std::max({nx, ny, nz});
-        const double min_cell = std::min({cell[0], cell[1], cell[2]});
-        for (int r = 0; r <= max_r; ++r) {
-            const int i0 = std::max(0, ic - r), i1 = std::min(nx - 1, ic + r);
-            const int j0 = std::max(0, jc - r), j1 = std::min(ny - 1, jc + r);
-            const int k0 = std::max(0, kc - r), k1 = std::min(nz - 1, kc + r);
-            for (int k = k0; k <= k1; ++k) {
-                for (int j = j0; j <= j1; ++j) {
-                    for (int i = i0; i <= i1; ++i) {
-                        if (r > 0) {
-                            const bool on_shell = (i == i0 || i == i1 || j == j0 || j == j1 ||
-                                                   k == k0 || k == k1);
-                            if (!on_shell) {
-                                continue;
-                            }
-                        }
-                        for (const std::size_t idx :
-                             bins[static_cast<std::size_t>(flat(i, j, k))]) {
-                            consider(idx);
-                        }
-                    }
-                }
-            }
-            if (r > 0 && std::isfinite(best.distance) &&
-                best.distance <= static_cast<double>(r) * min_cell) {
-                break;
-            }
+void FeatureIndex::consider(std::size_t segment, const Eigen::Vector3d& p,
+                            ClosestOnFeature& best) const {
+    const auto& [a, b] = segments_[segment];
+    const Eigen::Vector3d ab = b - a;
+    const double denom = ab.squaredNorm();
+    Eigen::Vector3d q = a;
+    if (denom > 0.0) {
+        const double t = std::clamp((p - a).dot(ab) / denom, 0.0, 1.0);
+        q = a + t * ab;
+    }
+    const double d = (p - q).norm();
+    if (d < best.distance) {
+        best.distance = d;
+        best.point = q;
+    }
+}
+
+ClosestOnFeature FeatureIndex::closest(const Eigen::Vector3d& p) const {
+    ClosestOnFeature best;
+    if (bins_.empty()) {
+        for (std::size_t s = 0; s < segments_.size(); ++s) {
+            consider(s, p, best);
         }
         return best;
     }
-};
-
-ClosestOnFeature closest_on_features_brute(const Eigen::Vector3d& p, const TriSurface& surface,
-                                           std::span<const SharpEdge> edges) {
-    ClosestOnFeature best;
-    for (const auto& e : edges) {
-        if (e.v0 >= surface.vertices.size() || e.v1 >= surface.vertices.size()) {
-            continue;
+    const Eigen::Vector3d local = (p - origin_).cwiseQuotient(cell_);
+    const Eigen::Vector3i n = Eigen::Vector3i::Constant(n_);
+    const Eigen::Vector3i last = n - Eigen::Vector3i::Ones();
+    const Eigen::Vector3i centre =
+        local.array().floor().cwiseMax(0.0).cwiseMin(n_ - 1.0).cast<int>();
+    for (int r = 0; r < n_; ++r) {
+        const Eigen::Vector3i lo = (centre.array() - r).cwiseMax(0);
+        const Eigen::Vector3i hi = (centre.array() + r).matrix().cwiseMin(last);
+        for (int k = lo[2]; k <= hi[2]; ++k) {
+            for (int j = lo[1]; j <= hi[1]; ++j) {
+                for (int i = lo[0]; i <= hi[0]; ++i) {
+                    // Only the shell at radius r: the cells inside it are done.
+                    if (std::max({std::abs(i - centre[0]), std::abs(j - centre[1]),
+                                  std::abs(k - centre[2])}) != r) {
+                        continue;
+                    }
+                    for (const std::size_t s :
+                         bins_[static_cast<std::size_t>((k * n_ + j) * n_ + i)]) {
+                        consider(s, p, best);
+                    }
+                }
+            }
         }
-        const Eigen::Vector3d& a = surface.vertices[e.v0];
-        const Eigen::Vector3d& b = surface.vertices[e.v1];
-        const Eigen::Vector3d ab = b - a;
-        const double denom = ab.squaredNorm();
-        Eigen::Vector3d q = a;
-        if (denom > 0.0) {
-            const double t = std::clamp((p - a).dot(ab) / denom, 0.0, 1.0);
-            q = a + t * ab;
-        }
-        const double d = (p - q).norm();
-        if (d < best.distance) {
-            best.distance = d;
-            best.point = q;
+        if (best.distance <= distance_outside(p, origin_, cell_, n, lo, hi)) {
+            break;
         }
     }
     return best;
 }
-
-const EdgeGrid& feature_grid_for(const TriSurface& surface, std::span<const SharpEdge> edges) {
-    thread_local const SharpEdge* cached_data = nullptr;
-    thread_local std::size_t cached_n = 0;
-    thread_local const void* cached_surf = nullptr;
-    thread_local std::size_t cached_nv = 0;
-    thread_local EdgeGrid cached;
-    if (cached_data != edges.data() || cached_n != edges.size() ||
-        cached_surf != static_cast<const void*>(&surface) ||
-        cached_nv != surface.vertices.size()) {
-        cached.build(surface, edges);
-        cached_data = edges.data();
-        cached_n = edges.size();
-        cached_surf = static_cast<const void*>(&surface);
-        cached_nv = surface.vertices.size();
-    }
-    return cached;
-}
-
-} // namespace
 
 std::vector<SharpEdge> detect_sharp_edges(const TriSurface& surface, double sharp_angle_deg) {
     surface.validate();
@@ -223,27 +153,6 @@ std::vector<SharpEdge> detect_sharp_edges(const TriSurface& surface, double shar
         }
     }
     return out;
-}
-
-double distance_to_features(const Eigen::Vector3d& p, const TriSurface& surface,
-                            std::span<const SharpEdge> edges) {
-    return closest_on_features(p, surface, edges).distance;
-}
-
-ClosestOnFeature closest_on_features(const Eigen::Vector3d& p, const TriSurface& surface,
-                                     std::span<const SharpEdge> edges) {
-    if (edges.size() < 32) {
-        return closest_on_features_brute(p, surface, edges);
-    }
-    const auto& g = feature_grid_for(surface, edges);
-    if (g.bins.empty()) {
-        return closest_on_features_brute(p, surface, edges);
-    }
-    ClosestOnFeature best = g.query(surface, edges, p);
-    if (!std::isfinite(best.distance)) {
-        return closest_on_features_brute(p, surface, edges);
-    }
-    return best;
 }
 
 } // namespace polymesh::geom

@@ -1201,19 +1201,15 @@ struct BrepFaceIndex {
     }
 };
 
-/// Thread-local cache: rebuild when the shape identity or its bounds change
-/// (mirrors the triangle-grid cache in mesh/surface_project.cpp).
-const BrepFaceIndex& face_index_for(const CadModel& model, const TopoDS_Shape& shape) {
-    thread_local const TopoDS_Shape* cached_ptr = nullptr;
-    thread_local Eigen::Vector3d cached_lo = Eigen::Vector3d::Zero();
-    thread_local Eigen::Vector3d cached_hi = Eigen::Vector3d::Zero();
+/// One index per thread, kept while the thread asks about the same shape. The copy shares the
+/// shape's geometry and so keeps it alive: no other shape can turn up at its address.
+const BrepFaceIndex& face_index_for(const TopoDS_Shape& shape) {
+    thread_local TopoDS_Shape indexed;
     thread_local BrepFaceIndex cached;
-    if (cached_ptr != &shape || (cached_lo.array() != model.bbox_min().array()).any() ||
-        (cached_hi.array() != model.bbox_max().array()).any()) {
+    if (indexed.IsNull() || !indexed.IsEqual(shape)) {
+        indexed.Nullify(); // a build that throws leaves nothing behind
         cached.build(shape);
-        cached_ptr = &shape;
-        cached_lo = model.bbox_min();
-        cached_hi = model.bbox_max();
+        indexed = shape;
     }
     return cached;
 }
@@ -1272,7 +1268,7 @@ std::optional<ProjectResult> project_point_on_surface(const CadModel& model,
         return std::nullopt;
     }
     const auto* shape = static_cast<const TopoDS_Shape*>(model.shape_handle());
-    const BrepFaceIndex& index = face_index_for(model, *shape);
+    const BrepFaceIndex& index = face_index_for(*shape);
 
     const VertexQuery q = make_vertex_query(p);
 
@@ -1350,7 +1346,7 @@ std::optional<ProjectResult> foot_on_face(const CadModel& model, std::uint32_t f
         return std::nullopt;
     }
     const auto* shape = static_cast<const TopoDS_Shape*>(model.shape_handle());
-    const BrepFaceIndex& index = face_index_for(model, *shape);
+    const BrepFaceIndex& index = face_index_for(*shape);
     if (face_id >= index.faces.size()) {
         return std::nullopt;
     }
@@ -1365,7 +1361,7 @@ project_point_on_face(const CadModel& model, std::uint32_t face_id, const Eigen:
         return std::nullopt;
     }
     const auto* shape = static_cast<const TopoDS_Shape*>(model.shape_handle());
-    const BrepFaceIndex& index = face_index_for(model, *shape);
+    const BrepFaceIndex& index = face_index_for(*shape);
     if (face_id >= index.faces.size()) {
         return std::nullopt;
     }
@@ -1387,7 +1383,7 @@ project_point_on_edge(const CadModel& model, std::uint32_t edge_id, const Eigen:
         return std::nullopt;
     }
     const auto* shape = static_cast<const TopoDS_Shape*>(model.shape_handle());
-    const BrepFaceIndex& index = face_index_for(model, *shape);
+    const BrepFaceIndex& index = face_index_for(*shape);
     if (edge_id >= index.edges.size()) {
         return std::nullopt;
     }
@@ -1417,7 +1413,7 @@ double edge_distance_lower_bound(const CadModel& model, std::uint32_t edge_id,
         return 0.0;
     }
     const auto* shape = static_cast<const TopoDS_Shape*>(model.shape_handle());
-    return face_index_for(model, *shape).edge_lower_bound(edge_id, p);
+    return face_index_for(*shape).edge_lower_bound(edge_id, p);
 }
 
 std::optional<ProjectResult> project_point_on_vertex(const CadModel& model,
@@ -1427,7 +1423,7 @@ std::optional<ProjectResult> project_point_on_vertex(const CadModel& model,
         return std::nullopt;
     }
     const auto* shape = static_cast<const TopoDS_Shape*>(model.shape_handle());
-    const BrepFaceIndex& index = face_index_for(model, *shape);
+    const BrepFaceIndex& index = face_index_for(*shape);
     if (vertex_id >= index.vertices.size()) {
         return std::nullopt;
     }

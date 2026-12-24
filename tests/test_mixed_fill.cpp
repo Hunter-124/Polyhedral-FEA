@@ -327,9 +327,9 @@ TEST_CASE("a bore too small for the grid is refused, not left half open",
         CAPTURE(h);
         std::size_t inside = 0;
         try {
-            const auto filled = pipeline::volume_mesh(
-                model, h, pipeline::VolumeMesher::kGradedTet,
-                /*skin_layers=*/2, /*feature_refine=*/true);
+            const auto filled =
+                pipeline::volume_mesh(model, h, pipeline::VolumeMesher::kGradedTet,
+                                      /*skin_layers=*/2, /*feature_refine=*/true);
             for (const auto& element : filled.mesh.elements) {
                 Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
                 for (const auto n : element.nodes) {

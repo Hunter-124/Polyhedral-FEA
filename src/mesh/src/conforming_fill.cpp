@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "mesh/conforming_fill.hpp"
 
+#include "cvt_geometry.hpp"
 #include "mesh/brep_fidelity.hpp"
 #include "mesh/cell_validity.hpp"
 #include "mesh/fill_progress.hpp"
 #include "mesh/geogram_clip.hpp"
-#include "cvt_geometry.hpp"
 
 #if defined(POLYMESH_WITH_GEOGRAM) && POLYMESH_WITH_GEOGRAM
 #include <Delaunay_psm.h>
@@ -44,9 +44,10 @@ constexpr double kGrowth = 0.45;   // size gained per unit of distance from a sm
 constexpr double kMaxTurn = 0.35;  // radians a curve may turn over one element side
 constexpr double kPack = 0.72;     // least node spacing on a face, in sizes
 constexpr double kEncroach = 1.12; // clear zone around an edge segment, in half lengths
-constexpr double kTie = 1.0 - 1e-7; // a clearance met exactly counts as met, whatever the rounding
-constexpr double kShrink = 0.62;   // size factor at a place that did not come out right
-constexpr double kPoor = 0.35;     // shape quality below which a tetrahedron is worked on
+constexpr double kTie =
+    1.0 - 1e-7; // a clearance met exactly counts as met, whatever the rounding
+constexpr double kShrink = 0.62; // size factor at a place that did not come out right
+constexpr double kPoor = 0.35;   // shape quality below which a tetrahedron is worked on
 constexpr int kMaxRounds = 24;
 constexpr int kMaxGrowing = 5; // rounds in a row that each refine more places than the last
 // A side that turns by one radian bulges by tan(1/4)/2 = 0.128 of its length, the middle of a
@@ -206,13 +207,14 @@ class InsideTest {
     }
     [[nodiscard]] double distance(const Vec& p, double limit) const {
         double best = limit;
-        tree_.walk([&](const Eigen::AlignedBox3d& box) { return box.exteriorDistance(p) < best; },
-                   [&](std::uint32_t t) {
-                       const auto& f = surface_.triangles[t];
-                       best = std::min(best, tri_distance(p, surface_.vertices[f[0]],
-                                                          surface_.vertices[f[1]],
-                                                          surface_.vertices[f[2]]));
-                   });
+        tree_.walk(
+            [&](const Eigen::AlignedBox3d& box) { return box.exteriorDistance(p) < best; },
+            [&](std::uint32_t t) {
+                const auto& f = surface_.triangles[t];
+                best = std::min(best, tri_distance(p, surface_.vertices[f[0]],
+                                                   surface_.vertices[f[1]],
+                                                   surface_.vertices[f[2]]));
+            });
         return best;
     }
 
@@ -277,9 +279,8 @@ class SizeField {
     SizeField(double h, const SizeFieldFn& user) : h_(h), user_(user) {}
     void add(const Vec& p, double size) { places_.push_back({p, size}); }
     void rebuild() {
-        tree_.build(places_.size(), [&](std::size_t i) {
-            return Eigen::AlignedBox3d(places_[i].first);
-        });
+        tree_.build(places_.size(),
+                    [&](std::size_t i) { return Eigen::AlignedBox3d(places_[i].first); });
         least_ = h_;
         for (const auto& [p, size] : places_) {
             least_ = std::min(least_, size);
@@ -568,9 +569,8 @@ class Filler {
         for (std::size_t v = 0; v < first.size(); ++v) {
             for (const auto e : vertex_edges_[v]) {
                 const auto& edge = topo_.edges[e];
-                const double parts =
-                    std::max(edge.v0 == edge.v1 ? 5.0 : 1.0,
-                             std::ceil(edge.length / points_[v].size - 0.3));
+                const double parts = std::max(edge.v0 == edge.v1 ? 5.0 : 1.0,
+                                              std::ceil(edge.length / points_[v].size - 0.3));
                 first[v] = std::min(first[v], edge.length / parts);
             }
         }
@@ -640,9 +640,8 @@ class Filler {
         const double total = at.back();
         const auto where = [&](double d) -> Vec {
             const auto it = std::upper_bound(at.begin(), at.end(), d);
-            const auto i = static_cast<std::size_t>(
-                std::clamp<std::ptrdiff_t>(it - at.begin(), 1,
-                                           static_cast<std::ptrdiff_t>(at.size()) - 1));
+            const auto i = static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(
+                it - at.begin(), 1, static_cast<std::ptrdiff_t>(at.size()) - 1));
             const double span = at[i] - at[i - 1];
             return s[i - 1] + (span > 0.0 ? (d - at[i - 1]) / span : 0.0) * (s[i] - s[i - 1]);
         };
@@ -665,7 +664,8 @@ class Filler {
             const double step = (to - from) / kSteps;
             for (int i = 0; i < kSteps; ++i) {
                 sum[static_cast<std::size_t>(i) + 1] =
-                    sum[static_cast<std::size_t>(i)] + step / size_(where(from + (i + 0.5) * step));
+                    sum[static_cast<std::size_t>(i)] +
+                    step / size_(where(from + (i + 0.5) * step));
             }
             const int parts =
                 std::max(closed ? 5 : 1, static_cast<int>(std::ceil(sum.back() - 0.3)));
@@ -716,8 +716,8 @@ class Filler {
                     return !hit && box.exteriorDistance(mid) < 0.99 * r;
                 },
                 [&](std::uint32_t i) {
-                    hit = hit || (i != s.a && i != s.b &&
-                                  (points_[i].p - mid).norm() < 0.99 * r);
+                    hit = hit ||
+                          (i != s.a && i != s.b && (points_[i].p - mid).norm() < 0.99 * r);
                 });
             if (hit) {
                 size_.add(mid, kShrink * std::min(2.0 * r, size_(mid)));
@@ -760,7 +760,8 @@ class Filler {
         }
         return in;
     }
-    // The outline's sides run as the CAD edges do, so each is turned by the side the face is on.
+    // The outline's sides run as the CAD edges do, so each is turned by the side the face is
+    // on.
     [[nodiscard]] static double outline_area(const Flat& flat) {
         double area = 0.0;
         for (const auto& [a, b] : flat.outline) {
@@ -789,9 +790,11 @@ class Filler {
         flat.v = flat.normal.cross(flat.u);
         for (const auto i : rim_segments) {
             const auto uv = [&](const Vec& p) {
-                return Eigen::Vector2d((p - flat.origin).dot(flat.u), (p - flat.origin).dot(flat.v));
+                return Eigen::Vector2d((p - flat.origin).dot(flat.u),
+                                       (p - flat.origin).dot(flat.v));
             };
-            flat.outline.emplace_back(uv(points_[segments_[i].a].p), uv(points_[segments_[i].b].p));
+            flat.outline.emplace_back(uv(points_[segments_[i].a].p),
+                                      uv(points_[segments_[i].b].p));
         }
     }
 
@@ -803,8 +806,8 @@ class Filler {
         }
         seg_tree.build(segments_.size(), [&](std::size_t i) {
             const Vec mid = 0.5 * (points_[segments_[i].a].p + points_[segments_[i].b].p);
-            const double r =
-                0.5 * kEncroach * (points_[segments_[i].a].p - points_[segments_[i].b].p).norm();
+            const double r = 0.5 * kEncroach *
+                             (points_[segments_[i].a].p - points_[segments_[i].b].p).norm();
             return Eigen::AlignedBox3d(mid - Vec::Constant(r), mid + Vec::Constant(r));
         });
         std::vector<std::vector<std::uint32_t>> rim(topo_.faces.size());
@@ -848,19 +851,21 @@ class Filler {
             }
             bool free = true;
             grid.near(q->point, kPack * s, [&](std::uint32_t i) {
-                free = free && (points_[i].p - q->point).norm() >=
-                                   kPack * kTie * std::min(s, std::max(points_[i].size, 0.7 * s));
+                free =
+                    free && (points_[i].p - q->point).norm() >=
+                                kPack * kTie * std::min(s, std::max(points_[i].size, 0.7 * s));
             });
             if (!free) {
                 return;
             }
-            seg_tree.walk([&](const Eigen::AlignedBox3d& box) {
-                return free && box.contains(q->point);
-            }, [&](std::uint32_t i) {
-                const Vec& a = points_[segments_[i].a].p;
-                const Vec& b = points_[segments_[i].b].p;
-                free = free && (q->point - 0.5 * (a + b)).norm() >= 0.5 * kEncroach * kTie * (a - b).norm();
-            });
+            seg_tree.walk(
+                [&](const Eigen::AlignedBox3d& box) { return free && box.contains(q->point); },
+                [&](std::uint32_t i) {
+                    const Vec& a = points_[segments_[i].a].p;
+                    const Vec& b = points_[segments_[i].b].p;
+                    free = free && (q->point - 0.5 * (a + b)).norm() >=
+                                       0.5 * kEncroach * kTie * (a - b).norm();
+                });
             if (!free) {
                 return;
             }
@@ -882,7 +887,8 @@ class Filler {
                 on = OnFace{q->point, q->normal.normalized(), q->distance};
             }
             const Vec side = on.normal.cross(b - a).normalized();
-            const double reach = 0.5 * std::numbers::sqrt3 * std::max(size_(mid), 0.75 * (b - a).norm());
+            const double reach =
+                0.5 * std::numbers::sqrt3 * std::max(size_(mid), 0.75 * (b - a).norm());
             place(on.point + reach * side, side);
             place(on.point - reach * side, -side);
         }
@@ -948,12 +954,15 @@ class Filler {
             if (!box_.contains(p)) {
                 return;
             }
-            // Clear of the surface, so that no volume node falls in the ball of a surface facet.
+            // Clear of the surface, so that no volume node falls in the ball of a surface
+            // facet.
             const double clear = 0.62 * kTie * s;
             bool free = true;
-            near.walk([&](const Eigen::AlignedBox3d& box) {
-                return free && box.exteriorDistance(p) < clear;
-            }, [&](std::uint32_t i) { free = free && (points_[i].p - p).norm() >= clear; });
+            near.walk(
+                [&](const Eigen::AlignedBox3d& box) {
+                    return free && box.exteriorDistance(p) < clear;
+                },
+                [&](std::uint32_t i) { free = free && (points_[i].p - p).norm() >= clear; });
             if (free && inside_.distance(p, 0.55 * s) >= 0.55 * kTie * s && inside_(p)) {
                 points_.push_back({p, s, BoundarySupportKind::kUnknown, 0});
             }
@@ -975,7 +984,8 @@ class Filler {
             }
             const Vec mid = cb.center();
             const double s = size_(mid);
-            if (c.side > 1.5 * 1.1 * std::max(s - kGrowth * 0.6 * c.side * (c.side > 4.0 * s), 0.0) &&
+            if (c.side > 1.5 * 1.1 *
+                             std::max(s - kGrowth * 0.6 * c.side * (c.side > 4.0 * s), 0.0) &&
                 c.side > 1.5 * 1.1 * size_.least()) {
                 const double half = 0.5 * c.side;
                 for (int k = 0; k < 8; ++k) {
@@ -1009,9 +1019,12 @@ class Filler {
         // the size, fixed for each node, picks instead.
         for (std::size_t i = 0; i < points_.size(); ++i) {
             for (std::size_t k = 0; k < 3; ++k) {
-                const double shift = 1e-7 * (scramble(3 * order[i] + static_cast<std::uint32_t>(k)) /
-                                                 4294967295.0 - 0.5);
-                xyz[3 * i + k] = points_[order[i]].p[static_cast<Eigen::Index>(k)] / h_ + shift;
+                const double shift =
+                    1e-7 *
+                    (scramble(3 * order[i] + static_cast<std::uint32_t>(k)) / 4294967295.0 -
+                     0.5);
+                xyz[3 * i + k] =
+                    points_[order[i]].p[static_cast<Eigen::Index>(k)] / h_ + shift;
             }
         }
         GEO::Delaunay_var delaunay = GEO::Delaunay::create(3, "BDEL");
@@ -1040,7 +1053,8 @@ class Filler {
         // The kernel walks from a random cell, so the order of its cells changes from call to
         // call. Start each cell at its lowest node, keeping its orientation, and sort.
         for (Tet& t : all_) {
-            const auto low = static_cast<std::size_t>(std::min_element(t.begin(), t.end()) - t.begin());
+            const auto low =
+                static_cast<std::size_t>(std::min_element(t.begin(), t.end()) - t.begin());
             if (low != 0) {
                 // Two exchanges leave the orientation as it was.
                 std::swap(t[0], t[low]);
@@ -1069,7 +1083,8 @@ class Filler {
         std::vector<std::pair<std::uint64_t, std::uint32_t>> keyed(points_.size());
         for (std::uint32_t i = 0; i < points_.size(); ++i) {
             const std::uint32_t mix = scramble(i);
-            const auto round = static_cast<std::uint64_t>(31 - std::min(std::countl_zero(mix), 31));
+            const auto round =
+                static_cast<std::uint64_t>(31 - std::min(std::countl_zero(mix), 31));
             const Eigen::Array3d c = (points_[i].p - box_.min()).array() * scale;
             std::uint64_t curve = 0;
             for (unsigned bit = 0; bit < 10; ++bit) {
@@ -1106,9 +1121,9 @@ class Filler {
                 sides.push_back({f, i});
             }
         }
-        std::sort(sides.begin(), sides.end(),
-                  [](const Side& a, const Side& b) { return std::tie(a.nodes, a.cell) <
-                                                            std::tie(b.nodes, b.cell); });
+        std::sort(sides.begin(), sides.end(), [](const Side& a, const Side& b) {
+            return std::tie(a.nodes, a.cell) < std::tie(b.nodes, b.cell);
+        });
         const auto outer = static_cast<std::uint32_t>(all_.size()); // beyond the hull
         std::vector<std::uint32_t> to(all_.size() + 1);
         std::iota(to.begin(), to.end(), 0U);
@@ -1137,8 +1152,9 @@ class Filler {
             const Vec &a = points_[t[0]].p, &b = points_[t[1]].p, &c = points_[t[2]].p,
                       &d = points_[t[3]].p;
             const Vec mid = 0.25 * (a + b + c + d);
-            const double far = 0.05 * std::max({(a - b).norm(), (a - c).norm(), (a - d).norm(),
-                                                (b - c).norm(), (b - d).norm(), (c - d).norm()});
+            const double far =
+                0.05 * std::max({(a - b).norm(), (a - c).norm(), (a - d).norm(),
+                                 (b - c).norm(), (b - d).norm(), (c - d).norm()});
             if (inside_.distance(mid, far) >= far) {
                 firm[static_cast<std::size_t>(i)] = 1;
                 in[static_cast<std::size_t>(i)] = inside_(mid) ? 1 : 0;
@@ -1217,7 +1233,8 @@ class Filler {
             return false;
         }
         const Vec centre = a + (u.squaredNorm() * v.cross(w) + v.squaredNorm() * w.cross(u) +
-                                w.squaredNorm() * u.cross(v)) / det;
+                                w.squaredNorm() * u.cross(v)) /
+                                   det;
         return box_.contains(centre) && inside_(centre);
     }
     // Four nodes of one flat face enclose nothing.
@@ -1246,7 +1263,8 @@ class Filler {
         }
         return kNone;
     }
-    [[nodiscard]] bool lies_on(std::uint32_t face, const std::array<std::uint32_t, 3>& f) const {
+    [[nodiscard]] bool lies_on(std::uint32_t face,
+                               const std::array<std::uint32_t, 3>& f) const {
         const Vec &a = points_[f[0]].p, &b = points_[f[1]].p, &c = points_[f[2]].p;
         const Vec mid = (a + b + c) / 3.0;
         if (!flats_[face].normal.isZero()) {
@@ -1277,7 +1295,7 @@ class Filler {
         for (const auto& f : facets_) {
             for (int k = 0; k < 3; ++k) {
                 sides.insert(pair_key(f[static_cast<std::size_t>(k)],
-                                  f[static_cast<std::size_t>((k + 1) % 3)]));
+                                      f[static_cast<std::size_t>((k + 1) % 3)]));
             }
         }
         const auto shrink = [&](const Vec& p, double length, const char* what) {
@@ -1405,7 +1423,8 @@ class Filler {
     [[nodiscard]] double quality(const Tet& t) const {
         const Vec &a = points_[t[0]].p, &b = points_[t[1]].p, &c = points_[t[2]].p,
                   &d = points_[t[3]].p;
-        return signed_volume(a, b, c, d) <= 0.0 ? 0.0 : validity::tet_shape_quality(a, b, c, d);
+        return signed_volume(a, b, c, d) <= 0.0 ? 0.0
+                                                : validity::tet_shape_quality(a, b, c, d);
     }
     // What a tetrahedron costs. One nearly flat cell outweighs any number of plain ones, and
     // yet a change that leaves the worst cell alone and helps its neighbours still counts,
@@ -1427,14 +1446,16 @@ class Filler {
         std::vector<double> weight(points_.size(), 0.0);
         for (const Tet& t : tets_) {
             const Vec a = points_[t[0]].p;
-            const Vec u = points_[t[1]].p - a, v = points_[t[2]].p - a, w = points_[t[3]].p - a;
+            const Vec u = points_[t[1]].p - a, v = points_[t[2]].p - a,
+                      w = points_[t[3]].p - a;
             const double det = 2.0 * u.dot(v.cross(w));
             const double volume = det / 12.0;
             const Vec mean = a + 0.25 * (u + v + w);
             Vec centre = mean;
             if (quality(t) > 0.05) {
                 centre = a + (u.squaredNorm() * v.cross(w) + v.squaredNorm() * w.cross(u) +
-                              w.squaredNorm() * u.cross(v)) / det;
+                              w.squaredNorm() * u.cross(v)) /
+                                 det;
                 const double r = 0.7 * std::max({u.norm(), v.norm(), w.norm()});
                 if ((centre - mean).norm() > r) {
                     centre = mean + (centre - mean).normalized() * r;
@@ -1736,7 +1757,8 @@ class Filler {
         std::array<std::uint32_t, 4> bare{}, rest{}; // opposite an outside facet, or not
         std::size_t n = 0, m = 0;
         for (std::size_t k = 0; k < 4; ++k) {
-            (shared(t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]) ? rest[m++] : bare[n++]) = t[k];
+            (shared(t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]) ? rest[m++] : bare[n++]) =
+                t[k];
         }
         if (n != 2 || held_sides_.contains(pair_key(rest[0], rest[1])) ||
             face_under({bare[0], bare[1], rest[0]}) == kNone ||

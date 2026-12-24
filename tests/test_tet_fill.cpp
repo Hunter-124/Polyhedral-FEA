@@ -152,9 +152,9 @@ TEST_CASE("ray parity preserves diagonal columns in a tolerance-expanded bar") {
             surface.triangles[3] = {5, 6, 7};
         }
         for (const double h : {8.0, 6.0, 4.0, 2.8}) {
-            auto grid = make_bbox_grid_even(
-                {-1e-7, -1e-7, -1e-7}, {10.0 + 1e-7, 10.0 + 1e-7, 200.0 + 1e-7},
-                h / std::sqrt(2.0));
+            auto grid = make_bbox_grid_even({-1e-7, -1e-7, -1e-7},
+                                            {10.0 + 1e-7, 10.0 + 1e-7, 200.0 + 1e-7},
+                                            h / std::sqrt(2.0));
             grid.cell *= 0.5;
             grid.nx *= 2;
             grid.ny *= 2;
@@ -163,7 +163,8 @@ TEST_CASE("ray parity preserves diagonal columns in a tolerance-expanded bar") {
                 INFO("diagonal=" << alternate_diagonal << " h=" << h << " axis=" << ray_axis);
                 const auto inside = classify_cells_inside_axis(surface, grid, ray_axis);
                 REQUIRE(inside.size() == static_cast<std::size_t>(grid.cell_count()));
-                CHECK(std::all_of(inside.begin(), inside.end(), [](bool cell) { return cell; }));
+                CHECK(
+                    std::all_of(inside.begin(), inside.end(), [](bool cell) { return cell; }));
             }
         }
     }

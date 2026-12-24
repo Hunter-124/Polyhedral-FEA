@@ -14,8 +14,8 @@
 #include "geom/features.hpp"
 #include "geom/indicators.hpp"
 #include "geom/step.hpp"
-#include "mesh/conforming_fill.hpp"
 #include "mesh/cell_validity.hpp"
+#include "mesh/conforming_fill.hpp"
 #include "mesh/cvt_export.hpp"
 #include "mesh/cvt_lloyd.hpp"
 #include "mesh/cvt_sites.hpp"
@@ -251,13 +251,14 @@ struct ConformingFill {
 
 // The public `volume_mesh` below wraps this: a refinement-limit hit becomes an
 // auto-h retry and a zero-interior-cell fill a resolution refusal.
-static VolumeMeshOutput volume_mesh_impl(
-    const Model& model, double h, VolumeMesher mesher, int skin_layers, bool feature_refine,
-    std::span<const Eigen::Vector3d> refine_seeds, double seed_band, double element_tendency,
-    std::size_t max_elems, std::size_t max_dof, int auto_retry_budget,
-    const std::function<void()>& cancel_check, const mesh::SizeFieldFn& size_field,
-    const MeshStageSink& on_stage, const mesh::FillOptions& fill_options,
-    ConformingFill& conforming_fill) {
+static VolumeMeshOutput
+volume_mesh_impl(const Model& model, double h, VolumeMesher mesher, int skin_layers,
+                 bool feature_refine, std::span<const Eigen::Vector3d> refine_seeds,
+                 double seed_band, double element_tendency, std::size_t max_elems,
+                 std::size_t max_dof, int auto_retry_budget,
+                 const std::function<void()>& cancel_check,
+                 const mesh::SizeFieldFn& size_field, const MeshStageSink& on_stage,
+                 const mesh::FillOptions& fill_options, ConformingFill& conforming_fill) {
     const auto poll_cancel = [&] {
         if (cancel_check) {
             cancel_check();
@@ -1214,7 +1215,8 @@ static VolumeMeshOutput volume_mesh_impl(
             out.conforming_refused = conforming_fill.rejected;
         } else if (!fill_options.conforming) {
             out.conforming_refused = "not asked for";
-        } else if (!model.cad || !cad_topology || cad_topology->empty() || !mesh::geogram_available()) {
+        } else if (!model.cad || !cad_topology || cad_topology->empty() ||
+                   !mesh::geogram_available()) {
             out.conforming_refused = "the part has no CAD topology to start from";
         } else {
             auto fill = mesh::conforming_tet_fill(*model.cad, *cad_topology, model.surface, h,
@@ -1240,16 +1242,16 @@ static VolumeMeshOutput volume_mesh_impl(
         }
         if (!out.conforming) {
             auto graded = mesh::graded_tet_fill_surface(
-                model.surface, model.bbox_min, model.bbox_max, graded_h, std::max(1, skin_layers),
-                edges, feature_band, seeds, band, turn_deg, fit, graded_field, mirror, max_elems,
-                fill_options);
+                model.surface, model.bbox_min, model.bbox_max, graded_h,
+                std::max(1, skin_layers), edges, feature_band, seeds, band, turn_deg, fit,
+                graded_field, mirror, max_elems, fill_options);
             fill_h = graded.h_fine;
             out.size_floor = graded.h_coarse > graded_h * 1.001 ? graded.h_coarse : 0.0;
             out.mesh.nodes = std::move(graded.mesh.nodes);
             out.mesh.elements.reserve(graded.mesh.tets.size());
             for (const auto& tet : graded.mesh.tets) {
-                out.mesh.elements.push_back(
-                    fea::NodalElement{fea::ElementType::kTet4, {tet[0], tet[1], tet[2], tet[3]}});
+                out.mesh.elements.push_back(fea::NodalElement{
+                    fea::ElementType::kTet4, {tet[0], tet[1], tet[2], tet[3]}});
             }
             // Prefer true exterior faces after LEB (includes mid-edge free-surface nodes).
             out.boundary_quads = fea::extract_boundary_faces(out.mesh);
@@ -1268,7 +1270,8 @@ static VolumeMeshOutput volume_mesh_impl(
                     ? ", h raised to cell budget"
                     : "";
             out.mesher_note = std::format(
-                "graded tet v6 (multi-level LEB geo + cap collapse/void carve): {} tets ({} bulk, "
+                "graded tet v6 (multi-level LEB geo + cap collapse/void carve): {} tets ({} "
+                "bulk, "
                 "{} refined L1/L2, "
                 "{} feature, {} seed), h_bulk={:.4g}/h_L2~{:.4g} m (L0/L1/L2), "
                 "snap max|d|={:.3g} m mean|d|={:.3g} m"
@@ -1276,8 +1279,10 @@ static VolumeMeshOutput volume_mesh_impl(
                 out.mesh.elements.size(), graded.n_coarse_cells, graded.n_fine_cells,
                 graded.n_feature_cells, graded.n_seed_cells, graded.h_coarse, graded.h_fine,
                 conf.max_distance, conf.mean_distance, budget_note,
-                turn_deg > 0.0 ? std::format(", curv_turn≤{:.0f}°/cell", turn_deg) : std::string{},
-                n_thin_seeds > 0 ? std::format(", thin_seeds={}", n_thin_seeds) : std::string{});
+                turn_deg > 0.0 ? std::format(", curv_turn≤{:.0f}°/cell", turn_deg)
+                               : std::string{},
+                n_thin_seeds > 0 ? std::format(", thin_seeds={}", n_thin_seeds)
+                                 : std::string{});
             if (graded_field) {
                 out.mesher_note += std::format(
                     " | size_field h_min={:.4g} h_max={:.4g} m, levels L0={} L1={} L2={}{}",
@@ -1289,9 +1294,10 @@ static VolumeMeshOutput volume_mesh_impl(
                         : std::string{});
             }
             if (graded.classification_refinement_levels > 0) {
-                out.mesher_note += std::format(" | feature-aware classify L{} volume_err={:.4g}",
-                                               graded.classification_refinement_levels,
-                                               graded.classification_volume_error);
+                out.mesher_note +=
+                    std::format(" | feature-aware classify L{} volume_err={:.4g}",
+                                graded.classification_refinement_levels,
+                                graded.classification_volume_error);
             }
             out.mesher_note += " | conforming fill refused: " + out.conforming_refused;
             out.mesher_note += mirror_note();

@@ -21,7 +21,8 @@ std::size_t NodalMesh::drop_loose_tets() {
     std::vector<Face> faces;
     faces.reserve(4 * elements.size());
     for (std::size_t e = 0; e < elements.size(); ++e) {
-        if (elements[e].type != ElementType::kTet4 && elements[e].type != ElementType::kTet10) {
+        if (elements[e].type != ElementType::kTet4 &&
+            elements[e].type != ElementType::kTet10) {
             return 0;
         }
         const auto& n = elements[e].nodes;

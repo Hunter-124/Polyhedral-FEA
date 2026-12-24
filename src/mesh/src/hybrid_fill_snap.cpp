@@ -284,9 +284,10 @@ void snap_round(GradedFillState& s) {
             if (ni >= out.mesh.nodes.size()) {
                 continue;
             }
-            const auto target = parallel ? resolved[k]
-                                         : boundary_projection_target(surface, out.mesh.nodes[ni],
-                                                                      ni, projection, mirror);
+            const auto target = parallel
+                                    ? resolved[k]
+                                    : boundary_projection_target(surface, out.mesh.nodes[ni],
+                                                                 ni, projection, mirror);
             if (target && target->distance > 0.01 * hc && target->distance <= 2.5 * hc) {
                 stragglers.push_back(ni);
             }
@@ -449,9 +450,10 @@ void snap_round(GradedFillState& s) {
             if (ni >= out.mesh.nodes.size()) {
                 continue;
             }
-            const auto target = parallel ? resolved[k]
-                                         : boundary_projection_target(surface, out.mesh.nodes[ni],
-                                                                      ni, projection, mirror);
+            const auto target = parallel
+                                    ? resolved[k]
+                                    : boundary_projection_target(surface, out.mesh.nodes[ni],
+                                                                 ni, projection, mirror);
             if (!target || !(target->distance > thr) || target->distance > 2.5 * hc) {
                 continue;
             }

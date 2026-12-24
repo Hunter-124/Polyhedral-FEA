@@ -392,9 +392,9 @@ ReducedSolveResult solve_reduced_cg(const Eigen::SparseMatrix<double>& kff,
                               "max iterations={})",
                               name, options.cg_tol, options.cg_accept_tol, max_iters));
         const auto attempt_start = SolveClock::now();
-        CgAttempt attempt = run_cg(a, b, preconditioner, options.cg_tol, max_iters,
-                                   report_every, scaling, normalize ? rhs_norm / peak : rhs_norm,
-                                   options.on_progress);
+        CgAttempt attempt =
+            run_cg(a, b, preconditioner, options.cg_tol, max_iters, report_every, scaling,
+                   normalize ? rhs_norm / peak : rhs_norm, options.on_progress);
         total_iterations += attempt.iterations;
         if (normalize) {
             attempt.x *= peak;

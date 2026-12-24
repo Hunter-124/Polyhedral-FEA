@@ -25,7 +25,8 @@ namespace polymesh::mesh {
 template <class Body>
 void parallel_for_progress(std::size_t n, Body&& body, std::size_t min_parallel = 256) {
 #ifdef _OPENMP
-    if (n >= min_parallel && n < static_cast<std::size_t>(INT_MAX) && omp_get_max_threads() > 1) {
+    if (n >= min_parallel && n < static_cast<std::size_t>(INT_MAX) &&
+        omp_get_max_threads() > 1) {
         std::atomic<std::size_t> done{0};
         std::atomic<bool> failed{false};
         std::exception_ptr error;

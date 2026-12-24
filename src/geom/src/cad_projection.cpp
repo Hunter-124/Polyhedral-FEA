@@ -16,9 +16,9 @@
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepExtrema_ExtPC.hxx>
 #include <BRepTools.hxx>
+#include <BRepTopAdaptor_FClass2d.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
-#include <BRepTopAdaptor_FClass2d.hxx>
 #include <Bnd_Box.hxx>
 #include <ElSLib.hxx>
 #include <Extrema_ExtPS.hxx>
@@ -758,7 +758,8 @@ struct BrepFaceIndex {
     }
 
     /// See `foot_on_face`. False in `known` when the surface has no closed form.
-    std::optional<ProjectResult> foot(std::size_t f, const gp_Pnt& p, bool trimmed, bool& known) const {
+    std::optional<ProjectResult> foot(std::size_t f, const gp_Pnt& p, bool trimmed,
+                                      bool& known) const {
         known = true;
         const BRepAdaptor_Surface& surface = *adaptors[f];
         double u = 0.0, v = 0.0;

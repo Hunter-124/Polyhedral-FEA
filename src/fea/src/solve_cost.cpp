@@ -377,8 +377,8 @@ Eigen::SparseMatrix<double> free_dof_pattern(const NodalMesh& mesh, const Dirich
     std::vector<int> rows;
     std::vector<int> indices;
     const auto elements = [&](std::size_t col) {
-        return std::span<const std::size_t>(incident).subspan(
-            offsets[col], offsets[col + 1] - offsets[col]);
+        return std::span<const std::size_t>(incident).subspan(offsets[col],
+                                                              offsets[col + 1] - offsets[col]);
     };
     for (std::size_t col = 0; col < n; ++col) {
         // The three axes of a node usually have identical incident elements,
@@ -401,9 +401,10 @@ Eigen::SparseMatrix<double> free_dof_pattern(const NodalMesh& mesh, const Dirich
             }
             std::sort(rows.begin(), rows.end());
         }
-        if (rows.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) -
-                              indices.size()) {
-            throw FeaError("analyze_solve_cost: reduced pattern exceeds Eigen's int index range");
+        if (rows.size() >
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) - indices.size()) {
+            throw FeaError(
+                "analyze_solve_cost: reduced pattern exceeds Eigen's int index range");
         }
         indices.insert(indices.end(), rows.begin(), rows.end());
         pattern.outerIndexPtr()[col + 1] = static_cast<int>(indices.size());

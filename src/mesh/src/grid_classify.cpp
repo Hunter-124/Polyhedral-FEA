@@ -108,12 +108,11 @@ std::vector<bool> classify_impl(const geom::TriSurface& surface, const Cartesian
                 // Shared edges must evaluate bitwise-opposite predicates even
                 // when the compiler fuses a multiply and subtract (ARM FMA).
                 const auto edge = [&](const Eigen::Vector3d& P, const Eigen::Vector3d& Q) {
-                    const bool reverse =
-                        Q[a0] < P[a0] || (Q[a0] == P[a0] && Q[a1] < P[a1]);
+                    const bool reverse = Q[a0] < P[a0] || (Q[a0] == P[a0] && Q[a1] < P[a1]);
                     const Eigen::Vector3d& U = reverse ? Q : P;
                     const Eigen::Vector3d& W = reverse ? P : Q;
-                    const double d = (W[a0] - U[a0]) * (c1 - U[a1]) -
-                                     (W[a1] - U[a1]) * (c0 - U[a0]);
+                    const double d =
+                        (W[a0] - U[a0]) * (c1 - U[a1]) - (W[a1] - U[a1]) * (c0 - U[a0]);
                     return reverse ? -d : d;
                 };
                 const double d1 = edge(A, B);

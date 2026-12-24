@@ -38,17 +38,16 @@ struct Part {
 };
 
 Part load(const std::string& name) {
-    Part part{polymesh::geom::load_cad("tests/fixtures/conforming/" + name + ".step")
-                  .scaled(1e-3),
-              {}};
+    Part part{
+        polymesh::geom::load_cad("tests/fixtures/conforming/" + name + ".step").scaled(1e-3),
+        {}};
     part.topo = polymesh::geom::extract_topology(part.cad, 24);
     return part;
 }
 
 ConformingFillOutput fill(const Part& part, double h, std::size_t max_tets = 400000) {
-    return polymesh::mesh::conforming_tet_fill(part.cad, part.topo,
-                                               part.cad.tessellate(0.02 * h, 0.2), h, {},
-                                               max_tets);
+    return polymesh::mesh::conforming_tet_fill(
+        part.cad, part.topo, part.cad.tessellate(0.02 * h, 0.2), h, {}, max_tets);
 }
 
 double tet_volume(const ConformingFillOutput& mesh, const std::array<std::uint32_t, 4>& t) {
@@ -107,28 +106,27 @@ TEST_CASE("conforming fill holds the part at sizes far above its details",
         SKIP("needs OpenCASCADE and Geogram");
     }
     constexpr double kPi = std::numbers::pi;
-    const auto c = GENERATE(Case{"turned_l", 6.0, 22500.0, 1e-9},
-                            Case{"turned_l", 2.5, 22500.0, 1e-9},
-                            Case{"bore_1mm", 6.0, 30.0 * 30.0 * 20.0 - kPi * 5.0, 1e-3},
-                            Case{"thin_tube", 5.0, kPi * 39.0 * 0.5 * 10.0 * 2.0, 0.06},
-                            Case{"slot_1mm", 5.0, 5800.0, 1e-9},
-                            Case{"round_slot", 8.0, 40.0 * 20.0 * 8.0 - 8.0 * (36.0 + kPi), 0.01},
-                            Case{"cone_tip", 4.0, kPi * 2000.0 / 3.0, 0.06},
-                            Case{"sphere", 5.0, kPi * 4000.0 / 3.0, 0.06},
-                            Case{"torus", 4.0, 2.0 * kPi * kPi * 500.0, 0.06},
-                            Case{"cylinder", 5.0, kPi * 1920.0, 0.04},
-                            Case{"filleted", 6.0, 5949.835, 0.01},
-                            // Slanted walls, sharp inner corners and a slot in a thin plate.
-                            Case{"notched_plate", 4.5, 764.4424, 0.005},
-                            Case{"notched_plate", 2.0, 764.4424, 0.005},
-                            // Three walls that meet in one inner corner.
-                            Case{"stepped_block", 9.0, 39313.4095, 1e-6},
-                            Case{"stepped_block", 4.0, 39313.4095, 1e-6},
-                            // A rounding that runs into two faces without an angle.
-                            Case{"filleted_shaft", 8.0, 12836.9177, 0.03},
-                            Case{"filleted_shaft", 3.0, 12836.9177, 0.03},
-                            Case{"quarter_tube", 8.0, kPi * 9000.0, 0.01},
-                            Case{"quarter_tube", 3.0, kPi * 9000.0, 0.01});
+    const auto c = GENERATE(
+        Case{"turned_l", 6.0, 22500.0, 1e-9}, Case{"turned_l", 2.5, 22500.0, 1e-9},
+        Case{"bore_1mm", 6.0, 30.0 * 30.0 * 20.0 - kPi * 5.0, 1e-3},
+        Case{"thin_tube", 5.0, kPi * 39.0 * 0.5 * 10.0 * 2.0, 0.06},
+        Case{"slot_1mm", 5.0, 5800.0, 1e-9},
+        Case{"round_slot", 8.0, 40.0 * 20.0 * 8.0 - 8.0 * (36.0 + kPi), 0.01},
+        Case{"cone_tip", 4.0, kPi * 2000.0 / 3.0, 0.06},
+        Case{"sphere", 5.0, kPi * 4000.0 / 3.0, 0.06},
+        Case{"torus", 4.0, 2.0 * kPi * kPi * 500.0, 0.06},
+        Case{"cylinder", 5.0, kPi * 1920.0, 0.04}, Case{"filleted", 6.0, 5949.835, 0.01},
+        // Slanted walls, sharp inner corners and a slot in a thin plate.
+        Case{"notched_plate", 4.5, 764.4424, 0.005},
+        Case{"notched_plate", 2.0, 764.4424, 0.005},
+        // Three walls that meet in one inner corner.
+        Case{"stepped_block", 9.0, 39313.4095, 1e-6},
+        Case{"stepped_block", 4.0, 39313.4095, 1e-6},
+        // A rounding that runs into two faces without an angle.
+        Case{"filleted_shaft", 8.0, 12836.9177, 0.03},
+        Case{"filleted_shaft", 3.0, 12836.9177, 0.03},
+        Case{"quarter_tube", 8.0, kPi * 9000.0, 0.01},
+        Case{"quarter_tube", 3.0, kPi * 9000.0, 0.01});
     CAPTURE(c.part, c.h_mm);
     const Part part = load(c.part);
     const double h = 1e-3 * c.h_mm;
@@ -241,7 +239,8 @@ TEST_CASE("a point well inside a flat face projects onto itself", "[conforming_f
             const Vec p(1e-3 * (20.5 + 6.5 * i / 400.0), 1e-3 * (13.4 + 2.0 * j / 120.0), 0.0);
             double nearest = std::numeric_limits<double>::infinity();
             for (const auto& face : part.topo.faces) {
-                if (const auto q = polymesh::geom::project_point_on_face(part.cad, face.id, p)) {
+                if (const auto q =
+                        polymesh::geom::project_point_on_face(part.cad, face.id, p)) {
                     nearest = std::min(nearest, q->distance);
                 }
             }
@@ -251,7 +250,8 @@ TEST_CASE("a point well inside a flat face projects onto itself", "[conforming_f
     CHECK(worst < 1e-9);
 }
 
-TEST_CASE("conforming fill gives up early on a gap that narrows to nothing", "[conforming_fill]") {
+TEST_CASE("conforming fill gives up early on a gap that narrows to nothing",
+          "[conforming_fill]") {
     // A pin that rests in a wider bore: the two round faces touch along one line.
     const Part part = load("pin_in_bore");
     const auto mesh = fill(part, 1.8e-3);

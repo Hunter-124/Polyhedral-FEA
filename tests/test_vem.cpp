@@ -198,3 +198,78 @@ TEST_CASE("VEM k=2 MMS energy-norm order ~ 2 on hex path") {
                             << observed);
     REQUIRE(std::abs(observed - 2.0) < 0.2);
 }
+
+// Exact traction solution. Symmetry planes suppress rigid motion without
+// preventing Poisson contraction. Integrate each loaded face by hand.
+TEST_CASE("Uniaxial traction matches Hooke displacement, work and support force",
+          "[verification]") {
+    constexpr double stress = 1.0e6;
+    for (const bool vem : {false, true}) {
+        const auto mesh =
+            vem ? hex_as_vem_mesh(2, 2, 2) : box_hex_mesh(2, 2, 2, {1.0, 1.0, 1.0});
+        const auto n = static_cast<Eigen::Index>(mesh.nodes.size());
+        Eigen::VectorXd expected(3 * n);
+        Eigen::VectorXd forces = Eigen::VectorXd::Zero(3 * n);
+        Dirichlet bc;
+        for (Eigen::Index i = 0; i < n; ++i) {
+            const auto& p = mesh.nodes[static_cast<std::size_t>(i)];
+            for (int j = 0; j < 3; ++j) {
+                if (p[j] == 0.0) {
+                    bc.dof_values[3 * i + j] = 0.0;
+                }
+                const double factor = j == 0 ? 1.0 : -kSteel.poissons_ratio;
+                expected[3 * i + j] = factor * p[j] * stress / kSteel.youngs_modulus;
+            }
+            if (p.x() == 1.0) {
+                const double wy = p.y() == 0.5 ? 0.5 : 0.25;
+                const double wz = p.z() == 0.5 ? 0.5 : 0.25;
+                forces[3 * i] = stress * wy * wz;
+            }
+        }
+        for (const auto method : {SolveMethod::kDirect, SolveMethod::kCG}) {
+            CAPTURE(vem, method);
+            SolveOptions options;
+            options.method = method;
+            options.cg_tol = 1e-12;
+            const auto result = solve_elastostatics(mesh, kSteel, bc, forces, options);
+            REQUIRE(result.reactions_complete);
+            CHECK((result.cost.cg_iterations > 0) == (method == SolveMethod::kCG));
+            // Reassemble in physical coordinates and include support reactions.
+            const auto k = assemble_stiffness(mesh, kSteel);
+            CHECK((k * result.u - forces - result.reactions).norm() / forces.norm() < 1e-10);
+            CHECK((result.u - expected).norm() / expected.norm() < 1e-10);
+            const double work = stress * stress / kSteel.youngs_modulus;
+            CHECK(std::abs(forces.dot(result.u) / work - 1.0) < 1e-10);
+            Eigen::Vector3d balance = Eigen::Vector3d::Zero();
+            for (Eigen::Index i = 0; i < n; ++i) {
+                balance += result.reactions.segment<3>(3 * i) + forces.segment<3>(3 * i);
+            }
+            CHECK(balance.norm() / stress < 1e-10);
+        }
+    }
+}
+
+// The two traces match, but a non-affine mode has different energy.
+// See docs/solver-proof.md for the independent integrals on [-1,1]^3.
+TEST_CASE("VEM and Hex8 distinguish the cubic displacement mode", "[verification]") {
+    auto mesh = box_hex_mesh(1, 1, 1, {2.0, 2.0, 2.0});
+    for (auto& p : mesh.nodes) {
+        p.array() -= 1.0;
+    }
+    auto& el = mesh.elements.front();
+    Eigen::VectorXd d = Eigen::VectorXd::Zero(24);
+    for (std::size_t i = 0; i < el.nodes.size(); ++i) {
+        d[3 * static_cast<Eigen::Index>(i)] = mesh.nodes[el.nodes[i]].prod();
+    }
+    const auto hex = element_stiffness(mesh, el, kSteel);
+    el.faces = hex8_as_poly(el).faces;
+    el.type = ElementType::kPolyVem;
+    const auto vem = element_stiffness(mesh, el, kSteel);
+    const double nu = kSteel.poissons_ratio;
+    const double mu = kSteel.youngs_modulus / (2.0 * (1.0 + nu));
+    const double lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu);
+    const double exact = 8.0 * (lambda + 4.0 * mu) / 9.0;
+    CHECK(std::abs(vem.trace() / hex.trace() - 1.0) < 1e-12);
+    CHECK(std::abs(d.dot(hex * d) / exact - 1.0) < 1e-12);
+    CHECK(std::abs(d.dot(vem * d) / exact - 1.75) < 1e-12);
+}

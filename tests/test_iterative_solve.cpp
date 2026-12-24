@@ -10,6 +10,7 @@
 
 #include <Eigen/Eigenvalues>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -611,5 +612,48 @@ TEST_CASE("fully prescribed systems recover support reactions without a factoriz
         CHECK(solved.u.isZero());
         CHECK(solved.reactions.isApprox(-s.loads));
         CHECK(solved.cost.cg_iterations == 0);
+    }
+}
+
+// Archived CalculiX 2.23 C3D8 tips from bench/results/calculix-cantilever.json.
+// Build linear elements directly so CLI order promotion cannot alter the problem.
+TEST_CASE("Linear Hex8 cantilever reproduces four CalculiX tip displacements",
+          "[verification]") {
+    struct Reference {
+        int n;
+        double tip;
+    };
+    for (const auto& [n, tip] : {Reference{1, 5.603789e-05}, Reference{2, 0.0001205238},
+                                 Reference{4, 0.0001710356}, Reference{8, 0.0001916945}}) {
+        auto setup = make_cantilever_hex(4 * n, n, n);
+        setup.loads.setZero();
+        std::vector<Eigen::Index> tips;
+        for (std::size_t i = 0; i < setup.mesh.nodes.size(); ++i) {
+            const auto& p = setup.mesh.nodes[i];
+            if (std::abs(p.x() - setup.length) > 1e-12) {
+                continue;
+            }
+            // Each incident end face contributes a quarter of its load.
+            const auto weight = [](double x) { return x > 1e-12 && x < 0.1 - 1e-12 ? 2 : 1; };
+            const auto dof = 3 * static_cast<Eigen::Index>(i) + 2;
+            setup.loads[dof] = -1000.0 * weight(p.y()) * weight(p.z()) / (4 * n * n);
+            tips.push_back(dof);
+        }
+        REQUIRE(tips.size() == static_cast<std::size_t>((n + 1) * (n + 1)));
+        REQUIRE(std::abs(setup.loads.sum() + 1000.0) < 1e-10);
+        for (auto method : {SolveMethod::kDirect, SolveMethod::kCG}) {
+            SolveOptions options;
+            options.method = method;
+            options.cg_tol = 1e-11;
+            const auto solved =
+                solve_elastostatics(setup.mesh, kSteel, setup.bc, setup.loads, options);
+            double measured = 0.0;
+            for (auto dof : tips) {
+                measured = std::max(measured, std::abs(solved.u[dof]));
+            }
+            CAPTURE(n, method, tip, measured);
+            CHECK((solved.cost.cg_iterations > 0) == (method == SolveMethod::kCG));
+            CHECK(std::abs(measured / tip - 1.0) < 2e-7);
+        }
     }
 }

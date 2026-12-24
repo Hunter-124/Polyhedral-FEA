@@ -87,6 +87,9 @@ Order-1 median accuracy per case family, by mesh source.
 
 ## CalculiX: swapping the solver
 
+See the [current linear solver verification record](validation/linear-verification.md)
+for a reproducible API comparison and the CLI element order caveat.
+
 CalculiX 2.23 and PolyMesh agree in tip deflection to better than 2e-5% at every
 rung on identical structured hex8 cantilever meshes (48 / 216 / 1,200 / 7,776
 DOF). Both converge toward the shared reference: 72.19 → 40.20 → 15.13 → 4.88%

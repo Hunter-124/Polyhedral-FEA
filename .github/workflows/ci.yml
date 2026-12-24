@@ -34,7 +34,6 @@ jobs:
             ninja-build \
             cmake \
             g++ \
-            clang-tidy \
             libeigen3-dev \
             nlohmann-json3-dev \
             libomp-dev \
@@ -86,12 +85,6 @@ jobs:
         timeout-minutes: 15
         run: cmake --build build
 
-      - name: clang-tidy first-party sources
-        timeout-minutes: 12
-        run: |
-          run-clang-tidy -p build -j 0 \
-            '.*[/\\]Polyhedral-FEA[/\\](apps|src|tests)[/\\]'
-
       - name: Test
         timeout-minutes: 15
         # Working directory for discovered tests is the repo root (bench/reference).
@@ -123,6 +116,62 @@ jobs:
             --auto "shot build/stage/gui-smoke.png; quit"
           test -s build/stage/gui-smoke.png
           cmake --build build --target package
+
+  # Its own job, in shards: the whole tree takes about 80 CPU minutes, and as a
+  # step before `Test` a timeout here skipped the suite. No build is needed.
+  clang-tidy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            cmake \
+            g++ \
+            clang-tidy \
+            libeigen3-dev \
+            nlohmann-json3-dev \
+            libomp-dev \
+            libtbb-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxext-dev \
+            libocct-data-exchange-dev \
+            libocct-foundation-dev \
+            libocct-modeling-algorithms-dev \
+            libocct-modeling-data-dev \
+            libocct-ocaf-dev \
+            libocct-visualization-dev
+
+      - name: Configure
+        run: cmake --preset relwithdebinfo-ci
+
+      - name: clang-tidy first-party sources
+        run: |
+          python3 - > sources.txt <<'PY'
+          import json, os
+          root = os.getcwd()
+          dirs = tuple(f"{root}/{d}/" for d in ("apps", "src", "tests"))
+          files = sorted({c["file"] for c in json.load(open("build/compile_commands.json"))
+                          if c["file"].startswith(dirs)})
+          print(*files[${{ matrix.shard }}::6], sep="\n")
+          PY
+          test -s sources.txt
+          xargs -P "$(nproc)" -n 1 clang-tidy -p build --quiet < sources.txt
 
   # Cross-standard-library determinism. The mesher once produced a different mesh
   # under MSVC than under gcc (5 of 24 corpus pairs, 2026-08-14) because several

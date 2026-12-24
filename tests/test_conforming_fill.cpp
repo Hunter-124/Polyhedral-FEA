@@ -250,3 +250,12 @@ TEST_CASE("a point well inside a flat face projects onto itself", "[conforming_f
     }
     CHECK(worst < 1e-9);
 }
+
+TEST_CASE("conforming fill gives up early on a gap that narrows to nothing", "[conforming_fill]") {
+    // A pin that rests in a wider bore: the two round faces touch along one line.
+    const Part part = load("pin_in_bore");
+    const auto mesh = fill(part, 1.8e-3);
+    CHECK_FALSE(mesh.ok);
+    CHECK(mesh.rounds <= 8);
+    CHECK(mesh.refused.find("close in on each other") != std::string::npos);
+}

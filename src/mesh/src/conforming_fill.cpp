@@ -48,6 +48,7 @@ constexpr double kTie = 1.0 - 1e-7; // a clearance met exactly counts as met, wh
 constexpr double kShrink = 0.62;   // size factor at a place that did not come out right
 constexpr double kPoor = 0.35;     // shape quality below which a tetrahedron is worked on
 constexpr int kMaxRounds = 24;
+constexpr int kMaxGrowing = 5; // rounds in a row that each refine more places than the last
 // A side that turns by one radian bulges by tan(1/4)/2 = 0.128 of its length, the middle of a
 // facet by a sixth. A side across a bore is a third of its length away from the wall or more.
 constexpr double kSideBulge = 0.16;
@@ -333,6 +334,8 @@ class Filler {
         index_topology();
         first_sizes();
         std::string open;
+        std::size_t last_added = 0;
+        int growing = 0;
         for (int round = 1; round <= kMaxRounds; ++round) {
             out.rounds = round;
             size_.rebuild();
@@ -364,7 +367,16 @@ class Filler {
                 check(open);
             }
             if (size_.count() != before) {
-                out.refined_places += size_.count() - before;
+                const std::size_t added = size_.count() - before;
+                out.refined_places += added;
+                // A gap that can be meshed needs fewer new places every round. Where two faces
+                // touch along a line it narrows to nothing, and every round needs more.
+                growing = added > last_added ? growing + 1 : 0;
+                last_added = added;
+                if (growing > kMaxGrowing) {
+                    out.refused = "two faces close in on each other without an end at " + open;
+                    return out;
+                }
                 continue;
             }
             progress_.set_phase("conforming_quality");

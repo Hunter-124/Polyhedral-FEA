@@ -28,7 +28,8 @@ namespace polymesh::mesh {
 
 struct ConformingFillOutput {
     bool ok = false;
-    std::string refused; ///< why there is no mesh, when `ok` is false
+    std::string refused;    ///< why there is no mesh, when `ok` is false
+    bool unsettled = false; ///< refused with places still open; another size may settle
     std::vector<Eigen::Vector3d> nodes;
     std::vector<std::array<std::uint32_t, 4>> tets;
     /// CAD entity every node lies on; kUnknown for nodes inside the part.
@@ -37,6 +38,8 @@ struct ConformingFillOutput {
     std::size_t refined_places = 0; ///< places where the size had to be lowered
     double h_min = 0.0;             ///< smallest size used
     double q_min = 0.0;             ///< smallest tetrahedron shape quality
+    /// CAD faces without a facet: steps in the skin far lower than an element.
+    std::vector<std::uint32_t> absorbed_faces;
 };
 
 /// `surface` is a tessellation of `cad`, used only to tell inside from outside.

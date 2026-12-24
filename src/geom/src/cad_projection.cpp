@@ -654,6 +654,8 @@ struct BrepFaceIndex {
         projectors.resize(nf);
         seen.assign(nf, 0);
         outlines.clear();
+        spline_grids.clear();
+        spline_grids.resize(nf);
         outlines.resize(nf);
 
         constexpr double kInf = std::numeric_limits<double>::infinity();
@@ -757,6 +759,133 @@ struct BrepFaceIndex {
         return slot.get();
     }
 
+    /// Points of a free-form face over its parameter range, built on first use. The closest of
+    /// them is where the search for the nearest point starts.
+    struct SplineGrid {
+        int nu = 0, nv = 0;
+        double u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0;
+        double spacing = 0.0; ///< largest distance between neighbours
+        std::vector<Eigen::Vector3d> points;
+    };
+    mutable std::vector<SplineGrid> spline_grids;
+
+    const SplineGrid& spline_grid(std::size_t f) const {
+        SplineGrid& grid = spline_grids[f];
+        if (!grid.points.empty()) {
+            return grid;
+        }
+        const BRepAdaptor_Surface& surface = *adaptors[f];
+        BRepTools::UVBounds(faces[f], grid.u0, grid.u1, grid.v0, grid.v1);
+        const auto steps = [](int spans, int degree) {
+            return std::clamp(spans * (degree + 1), 12, 48);
+        };
+        grid.nu = grid.nv = 49;
+        if (surface.GetType() == GeomAbs_BSplineSurface) {
+            grid.nu = steps(surface.NbUKnots() - 1, surface.UDegree()) + 1;
+            grid.nv = steps(surface.NbVKnots() - 1, surface.VDegree()) + 1;
+        }
+        grid.points.reserve(static_cast<std::size_t>(grid.nu) *
+                            static_cast<std::size_t>(grid.nv));
+        for (int j = 0; j < grid.nv; ++j) {
+            for (int i = 0; i < grid.nu; ++i) {
+                const gp_Pnt at =
+                    surface.Value(grid.u0 + (grid.u1 - grid.u0) * i / (grid.nu - 1),
+                                  grid.v0 + (grid.v1 - grid.v0) * j / (grid.nv - 1));
+                grid.points.emplace_back(at.X(), at.Y(), at.Z());
+                const Eigen::Vector3d& here = grid.points.back();
+                const std::size_t n = grid.points.size() - 1;
+                if (i > 0) {
+                    grid.spacing = std::max(grid.spacing, (here - grid.points[n - 1]).norm());
+                }
+                if (j > 0) {
+                    grid.spacing = std::max(
+                        grid.spacing,
+                        (here - grid.points[n - static_cast<std::size_t>(grid.nu)]).norm());
+                }
+            }
+        }
+        return grid;
+    }
+
+    /// The parameters of the nearest point of a free-form face's surface, by Newton steps from
+    /// the closest grid point. False when the steps do not settle on a nearest point; the
+    /// general solver costs milliseconds, this microseconds.
+    bool spline_foot(std::size_t f, const gp_Pnt& p, double& u, double& v) const {
+        const SplineGrid& grid = spline_grid(f);
+        const BRepAdaptor_Surface& surface = *adaptors[f];
+        if (!(grid.u1 > grid.u0) || !(grid.v1 > grid.v0)) {
+            return false;
+        }
+        const Eigen::Vector3d q(p.X(), p.Y(), p.Z());
+        std::size_t start = 0;
+        double closest = std::numeric_limits<double>::infinity();
+        for (std::size_t n = 0; n < grid.points.size(); ++n) {
+            const double d = (grid.points[n] - q).squaredNorm();
+            if (d < closest) {
+                closest = d;
+                start = n;
+            }
+        }
+        // Far from the surface two places can be about as near, and only the solver that looks
+        // at all of them can tell.
+        if (closest > 16.0 * grid.spacing * grid.spacing) {
+            return false;
+        }
+        const auto column = static_cast<int>(start % static_cast<std::size_t>(grid.nu));
+        const auto row = static_cast<int>(start / static_cast<std::size_t>(grid.nu));
+        u = grid.u0 + (grid.u1 - grid.u0) * column / (grid.nu - 1);
+        v = grid.v0 + (grid.v1 - grid.v0) * row / (grid.nv - 1);
+        const bool round_u = surface.IsUClosed(), round_v = surface.IsVClosed();
+        const auto into = [](double x, double lo, double hi, bool round) {
+            if (round && (x < lo || x > hi)) {
+                x += x < lo ? hi - lo : lo - hi;
+            }
+            return std::clamp(x, lo, hi);
+        };
+        for (int step = 0; step < 24; ++step) {
+            gp_Pnt at;
+            gp_Vec du, dv, duu, dvv, duv;
+            surface.D2(u, v, at, du, dv, duu, dvv, duv);
+            const gp_Vec away(p, at);
+            const double gu = away.Dot(du), gv = away.Dot(dv);
+            const double lu = du.SquareMagnitude(), lv = dv.SquareMagnitude();
+            if (!(lu > 0.0) || !(lv > 0.0)) {
+                return false; // a point where the surface folds up
+            }
+            double a = lu + away.Dot(duu), b = du.Dot(dv) + away.Dot(duv),
+                   c = lv + away.Dot(dvv);
+            if (!(a > 0.0) || !(a * c - b * b > 1e-12 * lu * lv)) {
+                a = lu, b = du.Dot(dv), c = lv; // not a valley here: go straight downhill
+                if (!(a * c - b * b > 1e-12 * lu * lv)) {
+                    return false;
+                }
+            }
+            double to_u = u - (c * gu - b * gv) / (a * c - b * b);
+            double to_v = v - (a * gv - b * gu) / (a * c - b * b);
+            // At an end of the range the other direction is still free.
+            const bool end_u = !round_u && (to_u <= grid.u0 || to_u >= grid.u1);
+            const bool end_v = !round_v && (to_v <= grid.v0 || to_v >= grid.v1);
+            if (end_u && !end_v) {
+                to_u = std::clamp(to_u, grid.u0, grid.u1);
+                to_v = v - (gv + b * (to_u - u)) / c;
+            } else if (end_v && !end_u) {
+                to_v = std::clamp(to_v, grid.v0, grid.v1);
+                to_u = u - (gu + b * (to_v - v)) / a;
+            }
+            to_u = into(to_u, grid.u0, grid.u1, round_u);
+            to_v = into(to_v, grid.v0, grid.v1, round_v);
+            const double moved =
+                std::abs(to_u - u) * std::sqrt(lu) + std::abs(to_v - v) * std::sqrt(lv);
+            u = to_u;
+            v = to_v;
+            if (moved <= 1e-7 * grid.spacing) {
+                const gp_Pnt end = surface.Value(u, v);
+                return end.SquareDistance(p) <= closest * (1.0 + 1e-9);
+            }
+        }
+        return false;
+    }
+
     /// See `foot_on_face`. False in `known` when the surface has no closed form.
     std::optional<ProjectResult> foot(std::size_t f, const gp_Pnt& p, bool trimmed,
                                       bool& known) const {
@@ -778,6 +907,15 @@ struct BrepFaceIndex {
             break;
         case GeomAbs_Torus:
             ElSLib::Parameters(surface.Torus(), p, u, v);
+            break;
+        case GeomAbs_BezierSurface:
+        case GeomAbs_BSplineSurface:
+        case GeomAbs_SurfaceOfExtrusion:
+        case GeomAbs_SurfaceOfRevolution:
+            known = spline_foot(f, p, u, v);
+            if (!known) {
+                return std::nullopt;
+            }
             break;
         default:
             known = false;

@@ -259,3 +259,99 @@ TEST_CASE("conforming fill gives up early on a gap that narrows to nothing",
     CHECK(mesh.rounds <= 8);
     CHECK(mesh.refused.find("close in on each other") != std::string::npos);
 }
+
+// Two bodies joined with outlines that differ by hundredths leave a step all along the seam.
+// Elements that fit in it are tiny, and no layout with them ever settled.
+TEST_CASE("conforming fill leaves out a step far lower than an element", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const auto c = GENERATE(Case{"ledge_block", 4.0, 8024.036, 0.005},
+                            Case{"ledge_block", 2.0, 8024.036, 0.005},
+                            Case{"ledge_shaft", 4.0, 4036.3465, 0.04});
+    CAPTURE(c.part, c.h_mm);
+    const auto mesh = fill(load(c.part), 1e-3 * c.h_mm);
+    CAPTURE(mesh.refused, mesh.tets.size(), mesh.h_min, mesh.q_min);
+    REQUIRE(mesh.ok);
+    CHECK(mesh.absorbed_faces.size() == 1);
+    CHECK(mesh.tets.size() < 20000);
+    CHECK(mesh.q_min > 0.05);
+    double volume = 0.0;
+    for (const auto& t : mesh.tets) {
+        volume += 1e9 * tet_volume(mesh, t);
+    }
+    CAPTURE(volume, c.volume_mm3);
+    CHECK(std::abs(volume / c.volume_mm3 - 1.0) < c.volume_tol);
+    // One closed skin.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> uses;
+    for (const auto& f : skin(mesh)) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            ++uses[std::minmax(f[k], f[(k + 1) % 3])];
+        }
+    }
+    CHECK(std::all_of(uses.begin(), uses.end(),
+                      [](const auto& use) { return use.second == 2; }));
+}
+
+// The rim of a thin plate is as narrow as such a step, but the skin turns back behind it.
+TEST_CASE("conforming fill keeps the rim of a thin plate", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    // At 1 mm the nodes above and below pair up, and flat cells stand between the pairs.
+    const double h = GENERATE(1e-3, 3e-3);
+    const auto mesh = fill(load("thin_plate"), h);
+    CAPTURE(h, mesh.refused, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    CHECK(mesh.absorbed_faces.empty());
+    double volume = 0.0;
+    for (const auto& t : mesh.tets) {
+        volume += 1e9 * tet_volume(mesh, t);
+    }
+    CHECK(std::abs(volume / 5.04 - 1.0) < 1e-6);
+}
+
+TEST_CASE("the quick foot on a spline face is the nearest point", "[conforming_fill][geom]") {
+    if (!polymesh::geom::occ_enabled()) {
+        SKIP("needs OpenCASCADE");
+    }
+    const Part part = load("loft");
+    std::size_t compared = 0;
+    for (const auto& face : part.topo.faces) {
+        if (face.kind == polymesh::geom::CadSurfaceKind::kPlane) {
+            continue;
+        }
+        for (std::size_t i = 0; i < face.samples.size(); ++i) {
+            const auto x = static_cast<double>(i);
+            const Vec p = face.samples[i] +
+                          3e-4 * Vec(std::sin(1.7 * x), std::cos(2.3 * x), std::sin(0.7 * x));
+            const auto exact = polymesh::geom::project_point_on_face(part.cad, face.id, p);
+            const auto quick = polymesh::geom::foot_on_face(part.cad, face.id, p);
+            REQUIRE(exact);
+            if (exact->support_kind != polymesh::geom::CadSupportKind::kFace) {
+                continue; // the nearest point is on the outline
+            }
+            REQUIRE(quick);
+            // The general solver's distance is exact, its point can be micrometres beside it.
+            CHECK(std::abs(quick->distance - exact->distance) < 1e-9);
+            CHECK(std::abs((quick->point - p).norm() - exact->distance) < 1e-9);
+            ++compared;
+        }
+    }
+    CHECK(compared > 20);
+}
+
+// Next to a joint without a bend a facet may run from one face to the next. Over the rim
+// between a cone and a sphere it would cut the edge.
+TEST_CASE("conforming fill keeps the edge between a cone and a sphere", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    Part part{polymesh::geom::load_cad("tests/fixtures/parts/icecream_cone.step"), {}};
+    part.topo = polymesh::geom::extract_topology(part.cad, 24);
+    const auto mesh = fill(part, 8e-3);
+    CAPTURE(mesh.refused, mesh.rounds);
+    REQUIRE(mesh.ok);
+    CHECK(mesh.rounds == 1);
+    CHECK(mesh.q_min > 0.05);
+}

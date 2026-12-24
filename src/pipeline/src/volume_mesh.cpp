@@ -1224,6 +1224,7 @@ static VolumeMeshOutput volume_mesh_impl(
             out.conforming_refused = fill.refused;
             if (fill.ok) {
                 fill_h = h;
+                out.absorbed_faces = fill.absorbed_faces;
                 out.mesh.nodes = std::move(fill.nodes);
                 out.mesh.elements.reserve(fill.tets.size());
                 for (const auto& tet : fill.tets) {
@@ -1236,6 +1237,10 @@ static VolumeMeshOutput volume_mesh_impl(
                     "{} rounds, {} places refined, minQ={:.3f}",
                     out.mesh.elements.size(), h, fill.h_min, fill.rounds, fill.refined_places,
                     fill.q_min);
+                if (!fill.absorbed_faces.empty()) {
+                    out.mesher_note += std::format(", {} faces left out as steps under {:.3g} m",
+                                                   fill.absorbed_faces.size(), 0.05 * h);
+                }
             }
         }
         if (!out.conforming) {

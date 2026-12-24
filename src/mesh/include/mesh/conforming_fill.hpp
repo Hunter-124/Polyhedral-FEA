@@ -37,6 +37,8 @@ struct ConformingFillOutput {
     std::size_t refined_places = 0; ///< places where the size had to be lowered
     double h_min = 0.0;             ///< smallest size used
     double q_min = 0.0;             ///< smallest tetrahedron shape quality
+    /// CAD faces without a facet: steps in the skin far lower than an element.
+    std::vector<std::uint32_t> absorbed_faces;
 };
 
 /// `surface` is a tessellation of `cad`, used only to tell inside from outside.

@@ -1518,6 +1518,11 @@ void enforce_feature_resolution(const Model& model, VolumeMeshOutput& output,
         if (!feature_face[face_id] || face_has_patch[face_id]) {
             continue;
         }
+        if (std::find(output.absorbed_faces.begin(), output.absorbed_faces.end(), face_id) !=
+                output.absorbed_faces.end() &&
+            face_distance[face_id] <= limit) {
+            continue;
+        }
         // Projection collision repair cannot preserve a separate skin across
         // less than 5% of a fine lattice spacing. Account for that dimensional
         // absorption explicitly, rather than demanding an impossible normal

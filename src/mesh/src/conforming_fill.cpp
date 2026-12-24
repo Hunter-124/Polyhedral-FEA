@@ -347,7 +347,7 @@ class Filler {
                 out.refused = too_large();
                 return out;
             }
-            progress_.set_phase("conforming_layout", round, kMaxRounds);
+            fill_progress_phase("conforming_layout", round, kMaxRounds);
             const std::size_t before = size_.count();
             lay_edges(open);
             if (size_.count() == before) {
@@ -379,7 +379,7 @@ class Filler {
                 }
                 continue;
             }
-            progress_.set_phase("conforming_quality");
+            fill_progress_phase("conforming_quality");
             improve();
             finish(out);
             return out;
@@ -820,7 +820,7 @@ class Filler {
             }
         }
         for (const auto& face : topo_.faces) {
-            fill_progress_poll();
+            fill_progress_poll(face.id, topo_.faces.size());
             lay_face(face, rim[face.id], rim_segments[face.id], seg_tree);
         }
         n_surface_ = points_.size();
@@ -1001,7 +1001,7 @@ class Filler {
     // ---- Delaunay, then keep the tetrahedra inside the part -------------------
     void tetrahedralize() {
         geogram_ensure_initialized();
-        progress_.set_phase("conforming_tetrahedra");
+        fill_progress_phase("conforming_tetrahedra");
         const std::vector<std::uint32_t> order = insertion_order();
         std::vector<double> xyz(3 * points_.size());
         // Many nodes share one circle or one ball, and then rounding alone picks how they are
@@ -1052,6 +1052,9 @@ class Filler {
         }
         std::sort(all_.begin(), all_.end());
         keep_inside();
+        progress_.set_elements(tets_.size());
+        progress_.set_cells(all_.size(), all_.size()); // every cell judged
+        progress_.poll(true);
     }
     static std::uint32_t scramble(std::uint32_t i) {
         std::uint32_t mix = i * 2654435761U;

@@ -34,6 +34,8 @@ struct GradedFillState {
     GradedTetFillOutput& out;
     /// Coarse lattice spacing (metres).
     double hc;
+    /// +1 when the surface's triangles face out of the solid, -1 when into it.
+    double winding;
     /// Per node, the shortest incident edge of the refined lattice before any
     /// CAD projection (metres).
     std::vector<double> original_spacing;

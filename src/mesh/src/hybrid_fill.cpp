@@ -37,6 +37,18 @@ namespace {
 constexpr int kFaceNbr[6][3] = {{-1, 0, 0}, {1, 0, 0},  {0, -1, 0},
                                 {0, 1, 0},  {0, 0, -1}, {0, 0, 1}};
 
+/// +1 when the surface's triangles face out of the solid, -1 when they face into
+/// it. An STL may be wound either way, so the sign of the enclosed volume decides
+/// and never the file.
+double winding_sign(const geom::TriSurface& surface) {
+    double volume = 0.0;
+    for (const auto& tri : surface.triangles) {
+        volume += surface.vertices[tri[0]].dot(
+            surface.vertices[tri[1]].cross(surface.vertices[tri[2]]));
+    }
+    return volume < 0.0 ? -1.0 : 1.0;
+}
+
 /// Is `p` on the void side of the surface? Answered by the outward normal of
 /// the nearest triangle, which is the only inside/outside oracle available
 /// at a scale finer than the classifier's lattice samples. A point exactly
@@ -47,7 +59,7 @@ constexpr int kFaceNbr[6][3] = {{-1, 0, 0}, {1, 0, 0},  {0, -1, 0},
 /// The whole test runs on the folded point: reflection preserves the sign of
 /// (p − cp)·n because it reflects both vectors, so a tet and its mirror image
 /// are condemned or spared together.
-bool outside_solid(const geom::TriSurface& surface, const MirrorFrame* mirror,
+bool outside_solid(const geom::TriSurface& surface, double winding, const MirrorFrame* mirror,
                    const Eigen::Vector3d& raw) {
     const Eigen::Vector3d p = mirror_fold(mirror, raw);
     const auto cp = closest_on_surface(surface, p);
@@ -57,7 +69,7 @@ bool outside_solid(const geom::TriSurface& surface, const MirrorFrame* mirror,
     const auto& tri = surface.triangles[cp.triangle];
     const Eigen::Vector3d n = (surface.vertices[tri[1]] - surface.vertices[tri[0]])
                                   .cross(surface.vertices[tri[2]] - surface.vertices[tri[0]]);
-    return (p - cp.point).dot(n) > 0.0;
+    return winding * (p - cp.point).dot(n) > 0.0;
 }
 
 /// Classify the bbox lattice, fuse the grading marks, emit the coarse lattice
@@ -612,7 +624,7 @@ void carve_void_children(GradedFillState& s,
             if ((mask & static_cast<std::uint8_t>(1U << (a + 2 * b + 4 * c))) != 0) {
                 continue;
             }
-            if (!outside_solid(surface, mirror, centroid)) {
+            if (!outside_solid(surface, s.winding, mirror, centroid)) {
                 continue; // centroid is inside the solid: keep the tet
             }
             kill[ti] = 1;
@@ -661,7 +673,7 @@ void capture_initial_juts(GradedFillState& s) {
         fill_progress_poll();
         const Eigen::Vector3d& p = out.mesh.nodes[ni];
         if (surface_distance(surface, mirror, p) > initial_jut_threshold &&
-            outside_solid(surface, mirror, p)) {
+            outside_solid(surface, s.winding, mirror, p)) {
             initial_juts.insert(ni);
         }
     }
@@ -720,6 +732,7 @@ graded_tet_fill_surface(const geom::TriSurface& surface, const Eigen::Vector3d& 
                               .progress = progress,
                               .out = out,
                               .hc = classification.grid.max_edge(),
+                              .winding = detail::winding_sign(surface),
                               .original_spacing = {},
                               .initial_juts = {}};
     detail::project_refined_lattice(s);

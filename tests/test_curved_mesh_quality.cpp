@@ -410,6 +410,37 @@ TEST_CASE("curved scorecard: sphere hex passes, graded/hybrid lag or fail bar",
     REQUIRE(hybrid.m.m1_max <= kResidualFrac * h);
 }
 
+TEST_CASE("graded fill keeps a sphere round whichever way its triangles are wound",
+          "[curved][mesher]") {
+    const std::filesystem::path geom = "bench/geometries/edge/sphere.stl";
+    if (!std::filesystem::exists(geom)) {
+        SKIP("sphere.stl missing");
+    }
+    auto surface = polymesh::geom::load_stl(geom.string());
+    const double h = 0.15;
+    for (const bool flipped : {false, true}) {
+        CAPTURE(flipped);
+        if (flipped) {
+            for (auto& tri : surface.triangles) {
+                std::swap(tri[1], tri[2]);
+            }
+        }
+        const auto vol =
+            pipeline::volume_mesh(polymesh::testsupport::model_from_surface(surface), h,
+                                  pipeline::VolumeMesher::kGradedTet, /*skin_layers=*/2, true);
+        // The part is a sphere of radius 0.5 about (0.5, 0.5, 0.5): a boundary
+        // node well inside it is a pit carved into good material.
+        double deepest = 0.0;
+        for (const auto& quad : vol.boundary_quads) {
+            for (const auto ni : quad) {
+                const double r = (vol.mesh.nodes[ni] - Eigen::Vector3d(0.5, 0.5, 0.5)).norm();
+                deepest = std::max(deepest, 0.5 - r);
+            }
+        }
+        REQUIRE(deepest < 0.25 * h);
+    }
+}
+
 TEST_CASE("curved scorecard: cylinder_prism hex ranks above graded/hybrid",
           "[curved][mesher]") {
     const std::filesystem::path geom = "bench/geometries/public/cylinder_prism.stl";

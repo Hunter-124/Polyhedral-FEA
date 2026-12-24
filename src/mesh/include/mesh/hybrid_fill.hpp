@@ -42,6 +42,9 @@ struct FillOptions {
     /// Called on phase changes and at most five seconds apart in working loops.
     /// Individual synchronous CAD/kernel calls cannot be interrupted.
     std::function<void(const FillProgress&)> on_progress;
+    /// Graded tet on a CAD part: try `conforming_tet_fill` before the lattice. The lattice
+    /// mirrors its mesh about the part's planes of symmetry; the conforming fill does not.
+    bool conforming = true;
 };
 
 /// How a void carve treats material when it cannot close every tear it made. Normally

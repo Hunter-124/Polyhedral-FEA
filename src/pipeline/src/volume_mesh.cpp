@@ -243,6 +243,12 @@ MixedConversion convert_mixed_cells(std::vector<Eigen::Vector3d> nodes,
 }
 } // namespace
 
+/// What `volume_mesh` tells its two attempts about the conforming fill, and hears back.
+struct ConformingFill {
+    std::string rejected;   ///< why its mesh failed a later check; the lattice is used then
+    bool delivered = false; ///< set as soon as it gave a mesh
+};
+
 // The public `volume_mesh` below wraps this: a refinement-limit hit becomes an
 // auto-h retry and a zero-interior-cell fill a resolution refusal.
 static VolumeMeshOutput volume_mesh_impl(
@@ -250,7 +256,8 @@ static VolumeMeshOutput volume_mesh_impl(
     std::span<const Eigen::Vector3d> refine_seeds, double seed_band, double element_tendency,
     std::size_t max_elems, std::size_t max_dof, int auto_retry_budget,
     const std::function<void()>& cancel_check, const mesh::SizeFieldFn& size_field,
-    const MeshStageSink& on_stage, const mesh::FillOptions& fill_options) {
+    const MeshStageSink& on_stage, const mesh::FillOptions& fill_options,
+    ConformingFill& conforming_fill) {
     const auto poll_cancel = [&] {
         if (cancel_check) {
             cancel_check();
@@ -1203,12 +1210,17 @@ static VolumeMeshOutput volume_mesh_impl(
         }
         // First choice: the fill that starts from the CAD vertices and edges, so none is cut
         // off at any size. The lattice fill stays for the parts it refuses.
-        if (!model.cad || !cad_topology || cad_topology->empty() || !mesh::geogram_available()) {
+        if (!conforming_fill.rejected.empty()) {
+            out.conforming_refused = conforming_fill.rejected;
+        } else if (!fill_options.conforming) {
+            out.conforming_refused = "not asked for";
+        } else if (!model.cad || !cad_topology || cad_topology->empty() || !mesh::geogram_available()) {
             out.conforming_refused = "the part has no CAD topology to start from";
         } else {
             auto fill = mesh::conforming_tet_fill(*model.cad, *cad_topology, model.surface, h,
                                                   graded_field, max_elems, fill_options);
             out.conforming = fill.ok;
+            conforming_fill.delivered = fill.ok;
             out.conforming_refused = fill.refused;
             if (fill.ok) {
                 fill_h = h;
@@ -1282,8 +1294,8 @@ static VolumeMeshOutput volume_mesh_impl(
                                                graded.classification_volume_error);
             }
             out.mesher_note += " | conforming fill refused: " + out.conforming_refused;
+            out.mesher_note += mirror_note();
         }
-        out.mesher_note += mirror_note();
     } else if (mesher == VolumeMesher::kOctahedral) {
         // Experimental BCC octahedra → tet4 (ADR-0019). Not a product claim.
         auto fill = mesh::octa_fill_surface(model.surface, model.bbox_min, model.bbox_max, h);
@@ -2387,11 +2399,29 @@ volume_mesh(const Model& model, double h, VolumeMesher mesher, int skin_layers,
     if (!mesh::tear_repair.keep_closed) {
         mesh::tear_repair.started_over = false;
     }
-    try {
+    ConformingFill conforming_fill;
+    const auto attempt = [&] {
         return volume_mesh_impl(model, h, mesher, skin_layers, feature_refine, refine_seeds,
                                 seed_band, element_tendency, max_elems, max_dof,
                                 auto_retry_budget, cancel_check, size_field, on_stage,
-                                fill_options);
+                                fill_options, conforming_fill);
+    };
+    try {
+        // A check that turns the conforming mesh down must not cost the part its mesh.
+        try {
+            return attempt();
+        } catch (const mesh::ValidityError& e) {
+            if (!conforming_fill.delivered) {
+                throw;
+            }
+            conforming_fill = {e.what(), false};
+        } catch (const GeometryVolumeLimitError& e) {
+            if (!conforming_fill.delivered) {
+                throw;
+            }
+            conforming_fill = {e.what(), false};
+        }
+        return attempt();
     } catch (const mesh::RefinementLimitError& e) {
         if (auto_retry_budget <= 0) {
             throw;

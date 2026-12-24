@@ -332,6 +332,7 @@ struct FaceProbe {
     TopoDS_Face classified; ///< the face the explorer walks
     BRepClass_FaceExplorer explorer;
     BRepClass_FaceClassifier classifier;
+    std::unique_ptr<BRepTopAdaptor_FClass2d> outline; ///< built on first use
     detail::UvStateGrid grid;
     int n_classified = 0;
 
@@ -357,12 +358,23 @@ struct FaceProbe {
     }
 
     /// BRepClass_FaceClassifier::Perform(face, uv, tol) with its defaults
-    /// (gap check 0.1, no edge boxes), on the kept explorer.
+    /// (gap check 0.1, no edge boxes), on the kept explorer. Its ray misses or doubles a
+    /// crossing when it passes a corner within tolerances made for millimetres, and a part
+    /// here is in metres: about 1 point in 5000 well inside a face came back OUT. So the
+    /// outline polygon decides between IN and OUT when the two disagree.
     TopAbs_State classify_exact(const gp_Pnt2d& uv) {
         explorer.SetMaxTolerance(0.1);
         explorer.SetUseBndBox(Standard_False);
         classifier.BRepClass_FClassifier::Perform(explorer, uv, tol);
-        return classifier.State();
+        const TopAbs_State ray = classifier.State();
+        if (ray != TopAbs_IN && ray != TopAbs_OUT) {
+            return ray;
+        }
+        if (!outline) {
+            outline = std::make_unique<BRepTopAdaptor_FClass2d>(face, Precision::PConfusion());
+        }
+        const TopAbs_State polygon = outline->Perform(uv, Standard_True);
+        return polygon == TopAbs_IN || polygon == TopAbs_OUT ? polygon : ray;
     }
 
     /// classify_exact, answered from the UV state grid away from the
@@ -746,7 +758,7 @@ struct BrepFaceIndex {
     }
 
     /// See `foot_on_face`. False in `known` when the surface has no closed form.
-    std::optional<ProjectResult> foot(std::size_t f, const gp_Pnt& p, bool& known) const {
+    std::optional<ProjectResult> foot(std::size_t f, const gp_Pnt& p, bool trimmed, bool& known) const {
         known = true;
         const BRepAdaptor_Surface& surface = *adaptors[f];
         double u = 0.0, v = 0.0;
@@ -770,13 +782,15 @@ struct BrepFaceIndex {
             known = false;
             return std::nullopt;
         }
-        auto& outline = outlines[f];
-        if (!outline) {
-            outline =
-                std::make_unique<BRepTopAdaptor_FClass2d>(faces[f], Precision::PConfusion());
-        }
-        if (outline->Perform(gp_Pnt2d(u, v), Standard_True) != TopAbs_IN) {
-            return std::nullopt;
+        if (trimmed) {
+            auto& outline = outlines[f];
+            if (!outline) {
+                outline = std::make_unique<BRepTopAdaptor_FClass2d>(faces[f],
+                                                                    Precision::PConfusion());
+            }
+            if (outline->Perform(gp_Pnt2d(u, v), Standard_True) == TopAbs_OUT) {
+                return std::nullopt;
+            }
         }
         gp_Pnt at;
         gp_Vec du, dv;
@@ -1192,7 +1206,7 @@ std::optional<ProjectResult> project_point_on_surface(const CadModel& model,
 }
 
 std::optional<ProjectResult> foot_on_face(const CadModel& model, std::uint32_t face_id,
-                                          const Eigen::Vector3d& p) {
+                                          const Eigen::Vector3d& p, bool trimmed) {
     if (model.empty() || model.shape_handle() == nullptr) {
         return std::nullopt;
     }
@@ -1202,7 +1216,7 @@ std::optional<ProjectResult> foot_on_face(const CadModel& model, std::uint32_t f
         return std::nullopt;
     }
     bool known = false;
-    const auto foot = index.foot(face_id, gp_Pnt(p.x(), p.y(), p.z()), known);
+    const auto foot = index.foot(face_id, gp_Pnt(p.x(), p.y(), p.z()), trimmed, known);
     return known ? foot : project_point_on_face(model, face_id, p);
 }
 
@@ -1299,7 +1313,7 @@ std::optional<ProjectResult> project_point_on_face(const CadModel& /*model*/,
 }
 
 std::optional<ProjectResult> foot_on_face(const CadModel& /*model*/, std::uint32_t /*face_id*/,
-                                          const Eigen::Vector3d& /*p*/) {
+                                          const Eigen::Vector3d& /*p*/, bool /*trimmed*/) {
     return std::nullopt;
 }
 

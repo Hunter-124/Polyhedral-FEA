@@ -9,6 +9,9 @@
 
 #if defined(POLYMESH_WITH_GEOGRAM) && POLYMESH_WITH_GEOGRAM
 #include <Delaunay_psm.h>
+// On Windows it brings in windows.h, which defines these.
+#undef near
+#undef far
 #endif
 
 #include <Eigen/Geometry>
@@ -16,15 +19,13 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <deque>
 #include <format>
 #include <limits>
-#include <map>
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -40,11 +41,13 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 
 constexpr double kGrowth = 0.45;   // size gained per unit of distance from a small place
-constexpr double kMaxTurn = 0.7;   // radians a curve may turn over one element side
+constexpr double kMaxTurn = 0.35;  // radians a curve may turn over one element side
 constexpr double kPack = 0.72;     // least node spacing on a face, in sizes
 constexpr double kEncroach = 1.12; // clear zone around an edge segment, in half lengths
+constexpr double kTie = 1.0 - 1e-7; // a clearance met exactly counts as met, whatever the rounding
 constexpr double kShrink = 0.62;   // size factor at a place that did not come out right
-constexpr int kMaxRounds = 14;
+constexpr double kPoor = 0.35;     // shape quality below which a tetrahedron is worked on
+constexpr int kMaxRounds = 24;
 // A side that turns by one radian bulges by tan(1/4)/2 = 0.128 of its length, the middle of a
 // facet by a sixth. A side across a bore is a third of its length away from the wall or more.
 constexpr double kSideBulge = 0.16;
@@ -559,12 +562,39 @@ class Filler {
                 first[v] = std::min(first[v], edge.length / parts);
             }
         }
-        for (const auto& edge : topo_.edges) {
-            if (!held(edge)) {
-                continue;
+        for (std::size_t v = 0; v < first.size(); ++v) {
+            if (!narrow(static_cast<std::uint32_t>(v))) {
+                first[v] = 0.0;
             }
-            chain(edge, narrow(edge.v0) ? first[edge.v0] : 0.0,
-                  narrow(edge.v1) ? first[edge.v1] : 0.0);
+        }
+        // No short piece may be left between two clear radii, or behind one.
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto& edge : topo_.edges) {
+                if (!held(edge)) {
+                    continue;
+                }
+                double &a = first[edge.v0], &b = first[edge.v1];
+                const double rest = edge.length - a - b;
+                double most = kInf;
+                if (rest > 1e-3 * edge.length && rest < 0.5 * std::max(a, b)) {
+                    most = edge.length / (a > 0.0 && b > 0.0 ? 3.0 : 2.0);
+                } else if (rest < -1e-3 * edge.length &&
+                           edge.length > 1.3 * size_(edge.samples[edge.samples.size() / 2])) {
+                    most = 0.5 * edge.length;
+                }
+                for (double* r : {&a, &b}) {
+                    if (*r > most * (1.0 + 1e-9)) {
+                        *r = most;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (const auto& edge : topo_.edges) {
+            if (held(edge)) {
+                chain(edge, first[edge.v0], first[edge.v1]);
+            }
         }
         check_edges(open);
     }
@@ -606,13 +636,11 @@ class Filler {
         };
         std::vector<double> stops{0.0, total};
         const bool closed = edge.v0 == edge.v1;
-        // A short edge between two narrow corners has no room for both clear radii. When it
-        // still needs a node between its ends, the size decides alone.
-        if (first + last >= 0.999 * total && total > 1.3 * size_(where(0.5 * total))) {
-            first = last = 0.0;
-        }
-        if (first + last < 0.999 * total) {
-            const double from = first, to = total - last;
+        const double from = first, to = total - last;
+        if (first > 0.0 && last > 0.0 && std::abs(to - from) <= 0.02 * total &&
+            total > 1.3 * size_(where(0.5 * total))) {
+            stops.push_back(0.5 * (from + to));
+        } else if (to - from > 0.02 * total) {
             if (from > 0.0) {
                 stops.push_back(from);
             }
@@ -809,7 +837,7 @@ class Filler {
             bool free = true;
             grid.near(q->point, kPack * s, [&](std::uint32_t i) {
                 free = free && (points_[i].p - q->point).norm() >=
-                                   kPack * std::min(s, std::max(points_[i].size, 0.7 * s));
+                                   kPack * kTie * std::min(s, std::max(points_[i].size, 0.7 * s));
             });
             if (!free) {
                 return;
@@ -819,7 +847,7 @@ class Filler {
             }, [&](std::uint32_t i) {
                 const Vec& a = points_[segments_[i].a].p;
                 const Vec& b = points_[segments_[i].b].p;
-                free = free && (q->point - 0.5 * (a + b)).norm() >= 0.5 * kEncroach * (a - b).norm();
+                free = free && (q->point - 0.5 * (a + b)).norm() >= 0.5 * kEncroach * kTie * (a - b).norm();
             });
             if (!free) {
                 return;
@@ -909,12 +937,12 @@ class Filler {
                 return;
             }
             // Clear of the surface, so that no volume node falls in the ball of a surface facet.
-            const double clear = 0.62 * s;
+            const double clear = 0.62 * kTie * s;
             bool free = true;
             near.walk([&](const Eigen::AlignedBox3d& box) {
                 return free && box.exteriorDistance(p) < clear;
             }, [&](std::uint32_t i) { free = free && (points_[i].p - p).norm() >= clear; });
-            if (free && inside_.distance(p, 0.55 * s) >= 0.55 * s && inside_(p)) {
+            if (free && inside_.distance(p, 0.55 * s) >= 0.55 * kTie * s && inside_(p)) {
                 points_.push_back({p, s, BoundarySupportKind::kUnknown, 0});
             }
         };
@@ -964,9 +992,14 @@ class Filler {
         progress_.set_phase("conforming_tetrahedra");
         const std::vector<std::uint32_t> order = insertion_order();
         std::vector<double> xyz(3 * points_.size());
+        // Many nodes share one circle or one ball, and then rounding alone picks how they are
+        // joined: a part turned by a hair got other tetrahedra. A shift of a ten-millionth of
+        // the size, fixed for each node, picks instead.
         for (std::size_t i = 0; i < points_.size(); ++i) {
             for (std::size_t k = 0; k < 3; ++k) {
-                xyz[3 * i + k] = points_[order[i]].p[static_cast<Eigen::Index>(k)] / h_;
+                const double shift = 1e-7 * (scramble(3 * order[i] + static_cast<std::uint32_t>(k)) /
+                                                 4294967295.0 - 0.5);
+                xyz[3 * i + k] = points_[order[i]].p[static_cast<Eigen::Index>(k)] / h_ + shift;
             }
         }
         GEO::Delaunay_var delaunay = GEO::Delaunay::create(3, "BDEL");
@@ -1008,15 +1041,19 @@ class Filler {
         std::sort(all_.begin(), all_.end());
         keep_inside();
     }
+    static std::uint32_t scramble(std::uint32_t i) {
+        std::uint32_t mix = i * 2654435761U;
+        mix ^= mix >> 15U;
+        mix *= 2246822519U;
+        mix ^= mix >> 13U;
+        return mix;
+    }
     // Rounds of doubling size, each along a space-filling curve: quick to insert.
     [[nodiscard]] std::vector<std::uint32_t> insertion_order() const {
         const double scale = 1023.0 / box_.sizes().maxCoeff();
         std::vector<std::pair<std::uint64_t, std::uint32_t>> keyed(points_.size());
         for (std::uint32_t i = 0; i < points_.size(); ++i) {
-            std::uint32_t mix = i * 2654435761U;
-            mix ^= mix >> 15U;
-            mix *= 2246822519U;
-            mix ^= mix >> 13U;
+            const std::uint32_t mix = scramble(i);
             const auto round = static_cast<std::uint64_t>(31 - std::min(std::countl_zero(mix), 31));
             const Eigen::Array3d c = (points_[i].p - box_.min()).array() * scale;
             std::uint64_t curve = 0;
@@ -1035,145 +1072,146 @@ class Filler {
         }
         return order;
     }
+    // The facets that lie on a face of the part are walls. They split the tetrahedra into
+    // regions, and a region is inside or outside as a whole, so the skin is made of walls
+    // however flat the cells beside it are. Only where a wall is missing do both sides run
+    // together; there every cell is judged alone, and `check` finds the gap.
     void keep_inside() {
-        std::vector<char> keep(all_.size(), 0);
-        dbg_.clear();
-        const auto why = [&](const Tet& t, int r, double q) {
-            if (!std::getenv("CF_TRACE")) return;
+        struct Side {
+            std::array<std::uint32_t, 3> nodes;
+            std::uint32_t cell = 0;
+        };
+        std::vector<Side> sides;
+        sides.reserve(4 * all_.size());
+        for (std::uint32_t i = 0; i < all_.size(); ++i) {
+            const Tet& t = all_[i];
             for (std::size_t k = 0; k < 4; ++k) {
                 std::array<std::uint32_t, 3> f{t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]};
                 std::sort(f.begin(), f.end());
-                dbg_[f] = {r, q};
+                sides.push_back({f, i});
             }
+        }
+        std::sort(sides.begin(), sides.end(),
+                  [](const Side& a, const Side& b) { return std::tie(a.nodes, a.cell) <
+                                                            std::tie(b.nodes, b.cell); });
+        const auto outer = static_cast<std::uint32_t>(all_.size()); // beyond the hull
+        std::vector<std::uint32_t> to(all_.size() + 1);
+        std::iota(to.begin(), to.end(), 0U);
+        const auto root = [&](std::uint32_t i) {
+            while (to[i] != i) {
+                to[i] = to[to[i]];
+                i = to[i];
+            }
+            return i;
         };
+        for (std::size_t i = 0; i < sides.size();) {
+            const bool shared = i + 1 < sides.size() && sides[i + 1].nodes == sides[i].nodes;
+            const std::uint32_t other = shared ? sides[i + 1].cell : outer;
+            if (face_under(sides[i].nodes) == kNone) {
+                to[root(sides[i].cell)] = root(other);
+            }
+            i += shared ? 2 : 1;
+        }
+        // Which side each cell is on, and whether its centre is far enough from the surface
+        // to trust that.
+        std::vector<char> in(all_.size(), 0), firm(all_.size(), 0);
         const auto n = static_cast<std::ptrdiff_t>(all_.size());
+#pragma omp parallel for schedule(dynamic, 256)
         for (std::ptrdiff_t i = 0; i < n; ++i) {
             const Tet& t = all_[static_cast<std::size_t>(i)];
             const Vec &a = points_[t[0]].p, &b = points_[t[1]].p, &c = points_[t[2]].p,
                       &d = points_[t[3]].p;
-            const std::uint32_t face = common_face(t);
-            if (face != kNone) {
-                // Four nodes of one flat face enclose nothing.
-                if (topo_.faces[face].kind == geom::CadSurfaceKind::kPlane) {
-                    continue;
-                }
-                // Four nodes of one curved face: the cell belongs to the part only when the
-                // ball through them is centred in it. The centroid cannot tell, because long
-                // flat cells between the chords and the bulge of the face have it inside too.
-                const Vec u = b - a, v = c - a, w = d - a;
-                const double det = 2.0 * u.dot(v.cross(w));
-                if (det == 0.0) {
-                    continue;
-                }
-                const Vec centre = a + (u.squaredNorm() * v.cross(w) + v.squaredNorm() * w.cross(u) +
-                                        w.squaredNorm() * u.cross(v)) / det;
-                keep[static_cast<std::size_t>(i)] =
-                    box_.contains(centre) && inside_(centre) ? 1 : 0;
-                continue;
+            const Vec mid = 0.25 * (a + b + c + d);
+            const double far = 0.05 * std::max({(a - b).norm(), (a - c).norm(), (a - d).norm(),
+                                                (b - c).norm(), (b - d).norm(), (c - d).norm()});
+            if (inside_.distance(mid, far) >= far) {
+                firm[static_cast<std::size_t>(i)] = 1;
+                in[static_cast<std::size_t>(i)] = inside_(mid) ? 1 : 0;
             }
-            keep[static_cast<std::size_t>(i)] = inside_(0.25 * (a + b + c + d)) ? 1 : 0;
         }
+        std::vector<char> firm_in(to.size(), 0), firm_out(to.size(), 0);
+        firm_out[root(outer)] = 1;
+        for (std::uint32_t i = 0; i < all_.size(); ++i) {
+            if (firm[i] != 0) {
+                (in[i] != 0 ? firm_in : firm_out)[root(i)] = 1;
+            }
+        }
+        const auto thin = [&](std::uint32_t r) { return firm_in[r] == 0 && firm_out[r] == 0; };
         tets_.clear();
-        for (std::size_t i = 0; i < all_.size(); ++i) {
-            if (keep[i] != 0) {
-                tets_.push_back(all_[i]);
-            } else {
-                const auto cf = common_face(all_[i]);
-                why(all_[i], cf == kNone ? 1 : topo_.faces[cf].kind == geom::CadSurfaceKind::kPlane ? 2 : 3, quality(all_[i]));
+        std::unordered_set<std::uint64_t> drawn;
+        const auto take = [&](const Tet& t) {
+            tets_.push_back(t);
+            for (std::size_t a = 0; a < 4; ++a) {
+                for (std::size_t b = a + 1; b < 4; ++b) {
+                    drawn.insert(pair_key(t[a], t[b]));
+                }
+            }
+        };
+        for (std::uint32_t i = 0; i < all_.size(); ++i) {
+            const std::uint32_t r = root(i);
+            const bool leak = firm_in[r] != 0 && firm_out[r] != 0;
+            const Tet& t = all_[i];
+            if (!leak) {
+                if (firm_in[r] != 0) {
+                    take(t);
+                }
+            } else if (common_face(t) != kNone) {
+                if (!on_flat(t) && centred_inside(t)) {
+                    take(t);
+                }
+            } else if (firm[i] != 0 ? in[i] != 0
+                                    : inside_(0.25 * (points_[t[0]].p + points_[t[1]].p +
+                                                      points_[t[2]].p + points_[t[3]].p))) {
+                take(t);
             }
         }
-        peel();
+        // A region with no cell clear of the surface is a flat pocket between two drawings of
+        // the same face. The part does without it, unless an edge of the part runs through it.
+        std::vector<char> needed(to.size(), 0);
+        std::unordered_set<std::uint64_t> lost;
+        for (const Segment& s : segments_) {
+            if (!drawn.contains(pair_key(s.a, s.b))) {
+                lost.insert(pair_key(s.a, s.b));
+            }
+        }
+        if (!lost.empty()) {
+            for (std::uint32_t i = 0; i < all_.size(); ++i) {
+                for (std::size_t a = 0; a < 4 && thin(root(i)); ++a) {
+                    for (std::size_t b = a + 1; b < 4; ++b) {
+                        if (lost.contains(pair_key(all_[i][a], all_[i][b]))) {
+                            needed[root(i)] = 1;
+                        }
+                    }
+                }
+            }
+            for (std::uint32_t i = 0; i < all_.size(); ++i) {
+                if (needed[root(i)] != 0) {
+                    take(all_[i]);
+                }
+            }
+        }
+    }
+    // Four nodes of one curved face: the cell is part of the solid when the ball through them
+    // is centred in it. Its own centre cannot tell, because the long flat cells between the
+    // chords and the bulge of the face have theirs next to the surface.
+    [[nodiscard]] bool centred_inside(const Tet& t) const {
+        const Vec a = points_[t[0]].p;
+        const Vec u = points_[t[1]].p - a, v = points_[t[2]].p - a, w = points_[t[3]].p - a;
+        const double det = 2.0 * u.dot(v.cross(w));
+        if (det == 0.0) {
+            return false;
+        }
+        const Vec centre = a + (u.squaredNorm() * v.cross(w) + v.squaredNorm() * w.cross(u) +
+                                w.squaredNorm() * u.cross(v)) / det;
+        return box_.contains(centre) && inside_(centre);
+    }
+    // Four nodes of one flat face enclose nothing.
+    [[nodiscard]] bool on_flat(const Tet& t) {
+        const std::uint32_t face = common_face(t);
+        return face != kNone && topo_.faces[face].kind == geom::CadSurfaceKind::kPlane;
     }
     static std::uint64_t pair_key(std::uint32_t a, std::uint32_t b) {
         return static_cast<std::uint64_t>(std::min(a, b)) << 32U | std::max(a, b);
-    }
-    // Takes off flat tetrahedra that lie on a curved face with two facets outside. Their
-    // other two facets draw the same face with the other diagonal, so nothing is lost; an
-    // element side on a CAD edge never goes.
-    void peel() {
-        const char* way = std::getenv("CF_PEEL"); // comparison only: 0 none, 1 checked, else as before
-        if (way != nullptr && way[0] == '0') {
-            return;
-        }
-        std::unordered_set<std::uint64_t> held_sides;
-        for (const auto& s : segments_) {
-            held_sides.insert(pair_key(s.a, s.b));
-        }
-        for (int pass = 0; pass < 8; ++pass) {
-            std::vector<std::uint32_t> flat;
-            for (std::uint32_t i = 0; i < tets_.size(); ++i) {
-                const Tet& t = tets_[i];
-                if (common_face(t) != kNone && quality(t) < 0.15) {
-                    flat.push_back(i);
-                }
-            }
-            if (flat.empty()) {
-                return;
-            }
-            collect_facets();
-            std::unordered_set<std::uint64_t> sides;
-            std::vector<std::array<std::uint32_t, 3>> skin = facets_;
-            for (auto& f : skin) {
-                std::sort(f.begin(), f.end());
-                sides.insert(pair_key(f[0], f[1]));
-                sides.insert(pair_key(f[1], f[2]));
-                sides.insert(pair_key(f[0], f[2]));
-            }
-            std::sort(skin.begin(), skin.end());
-            std::unordered_set<std::uint32_t> touched;
-            std::vector<char> gone(tets_.size(), 0);
-            for (const auto i : flat) {
-                const Tet& t = tets_[i];
-                std::array<std::uint32_t, 4> bare{}; // nodes opposite an outside facet
-                std::size_t n = 0;
-                for (std::size_t k = 0; k < 4; ++k) {
-                    std::array<std::uint32_t, 3> f{t[(k + 1) % 4], t[(k + 2) % 4],
-                                                   t[(k + 3) % 4]};
-                    std::sort(f.begin(), f.end());
-                    if (std::binary_search(skin.begin(), skin.end(), f)) {
-                        bare[n++] = t[k];
-                    }
-                }
-                if (n != 2 || sides.contains(pair_key(bare[0], bare[1])) ||
-                    std::any_of(t.begin(), t.end(),
-                                [&](std::uint32_t v) { return touched.contains(v); })) {
-                    continue;
-                }
-                std::array<std::uint32_t, 2> shared{};
-                std::size_t m = 0;
-                for (const auto v : t) {
-                    if (v != bare[0] && v != bare[1]) {
-                        shared[m++] = v;
-                    }
-                }
-                if (held_sides.contains(pair_key(shared[0], shared[1]))) {
-                    continue;
-                }
-                // Only when the two facets it uncovers lie on the face themselves.
-                if (way != nullptr && way[0] == '1' &&
-                    (face_under({bare[0], bare[1], shared[0]}) == kNone ||
-                     face_under({bare[0], bare[1], shared[1]}) == kNone)) {
-                    continue;
-                }
-                gone[i] = 1;
-                if (std::getenv("CF_TRACE")) for (std::size_t k = 0; k < 4; ++k) {
-                    std::array<std::uint32_t, 3> f{t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]};
-                    std::sort(f.begin(), f.end());
-                    dbg_[f] = {4, quality(t)};
-                }
-                touched.insert(t.begin(), t.end());
-            }
-            if (touched.empty()) {
-                return;
-            }
-            std::size_t kept = 0;
-            for (std::size_t i = 0; i < tets_.size(); ++i) {
-                if (gone[i] == 0) {
-                    tets_[kept++] = tets_[i];
-                }
-            }
-            tets_.resize(kept);
-        }
     }
     // The face a boundary facet lies on. Three nodes of one face are not enough: across a
     // narrow bore or slot they span the opening. So the middle of the facet and of its sides
@@ -1199,34 +1237,16 @@ class Filler {
         if (!flats_[face].normal.isZero()) {
             return on_face(face, mid).has_value();
         }
-        const auto away = [&](const Vec& p, Vec* normal) {
-            const auto q = on_face(face, p);
-            if (q) {
-                if (normal != nullptr) {
-                    *normal = q->normal;
-                }
-                return q->distance;
-            }
-            // Next to a hole the middle of a side can project outside the outline.
-            const auto near = geom::project_point_on_face(cad_, face, p);
-            if (!near) {
-                return kInf;
-            }
-            if (normal != nullptr) {
-                *normal = near->normal.normalized();
-            }
-            return near->distance;
-        };
         const double longest = std::max({(a - b).norm(), (b - c).norm(), (c - a).norm()});
-        Vec normal = Vec::Zero();
-        if (away(mid, &normal) > kFacetBulge * longest ||
-            std::abs(normal.dot((b - a).cross(c - a).normalized())) < 0.5) {
-            if (std::getenv("CF_TRACE")) std::fprintf(stderr, "MID face %u kind %d len %.3f %.3f %.3f ratio %.3f dot %.3f tets %zu\n", face, (int)topo_.faces[face].kind, 1e3*(a-b).norm(), 1e3*(b-c).norm(), 1e3*(c-a).norm(), away(mid,nullptr)/longest, normal.dot((b - a).cross(c - a).normalized()), tets_.size());
+        const auto q = on_face(face, mid);
+        if (!q || q->distance > kFacetBulge * longest ||
+            std::abs(q->normal.dot((b - a).cross(c - a).normalized())) < 0.5) {
             return false;
         }
+        // The middle of a side along a rim can lie just outside the outline.
         for (const auto& [u, v] : {std::pair(a, b), std::pair(b, c), std::pair(c, a)}) {
-            if (away(0.5 * (u + v), nullptr) > kSideBulge * (u - v).norm()) {
-                if (std::getenv("CF_TRACE")) std::fprintf(stderr, "SIDE face %u kind %d len %.3f ratio %.3f tets %zu\n", face, (int)topo_.faces[face].kind, 1e3*(u-v).norm(), away(0.5*(u+v),nullptr)/(u-v).norm(), tets_.size());
+            const auto side = geom::foot_on_face(cad_, face, 0.5 * (u + v), false);
+            if (!side || side->distance > kSideBulge * (u - v).norm()) {
                 return false;
             }
         }
@@ -1238,13 +1258,10 @@ class Filler {
     // Lowers the size wherever an edge is missing or a boundary facet leaves its face.
     void check(std::string& open) {
         std::unordered_set<std::uint64_t> sides;
-        const auto pair = [](std::uint32_t a, std::uint32_t b) {
-            return static_cast<std::uint64_t>(std::min(a, b)) << 32U | std::max(a, b);
-        };
         collect_facets();
         for (const auto& f : facets_) {
             for (int k = 0; k < 3; ++k) {
-                sides.insert(pair(f[static_cast<std::size_t>(k)],
+                sides.insert(pair_key(f[static_cast<std::size_t>(k)],
                                   f[static_cast<std::size_t>((k + 1) % 3)]));
             }
         }
@@ -1253,21 +1270,16 @@ class Filler {
             open = place(what, p);
         };
         for (const auto& s : segments_) {
-            if (!sides.contains(pair(s.a, s.b))) {
+            if (!sides.contains(pair_key(s.a, s.b))) {
                 shrink(0.5 * (points_[s.a].p + points_[s.b].p),
                        (points_[s.a].p - points_[s.b].p).norm(), "edge");
             }
         }
         for (const auto& f : facets_) {
             if (face_under(f) == kNone) {
-                if (std::getenv("CF_TRACE")) {
-                    auto g = f; std::sort(g.begin(), g.end());
-                    const auto it = dbg_.find(g);
-                    std::fprintf(stderr, "BAD %s reason %d q %.4f stage %s\n", common_face(f) == kNone ? "noface" : "shape", it == dbg_.end() ? 0 : it->second.first, it == dbg_.end() ? -1.0 : it->second.second, points_.size() > n_surface_ ? "volume" : "surface");
-                }
                 const Vec &a = points_[f[0]].p, &b = points_[f[1]].p, &c = points_[f[2]].p;
                 shrink((a + b + c) / 3.0,
-                       std::min({(a - b).norm(), (b - c).norm(), (c - a).norm()}), "face");
+                       std::max({(a - b).norm(), (b - c).norm(), (c - a).norm()}), "face");
             }
         }
     }
@@ -1315,6 +1327,10 @@ class Filler {
         }
         const auto saved = keep_points();
         const std::size_t places = size_.count();
+        held_sides_.clear();
+        for (const auto& s : segments_) {
+            held_sides_.insert(pair_key(s.a, s.b));
+        }
         climb();
         // The climb moves nodes along curved faces: look at every facet once more.
         std::string open;
@@ -1376,6 +1392,13 @@ class Filler {
                   &d = points_[t[3]].p;
         return signed_volume(a, b, c, d) <= 0.0 ? 0.0 : validity::tet_shape_quality(a, b, c, d);
     }
+    // What a tetrahedron costs. One nearly flat cell outweighs any number of plain ones, and
+    // yet a change that leaves the worst cell alone and helps its neighbours still counts,
+    // which is often what frees the worst one.
+    [[nodiscard]] double cost(const Tet& t) const {
+        const double q = quality(t);
+        return q <= 0.0 ? 1e12 : 1.0 / (q * q * q + 1e-9);
+    }
     [[nodiscard]] double worst() const {
         double q = 1.0;
         for (const Tet& t : tets_) {
@@ -1421,7 +1444,8 @@ class Filler {
     // Alternates exchanging the poor tetrahedra around an edge or a face for better ones
     // with moving single nodes, until neither helps.
     void climb() {
-        for (int pass = 0; pass < 8; ++pass) {
+        stuck_.assign(points_.size(), -1.0);
+        for (int pass = 0; pass < 24; ++pass) {
             index_stars();
             const std::size_t changed = exchange() + move_nodes();
             tets_.erase(std::remove_if(tets_.begin(), tets_.end(),
@@ -1475,13 +1499,13 @@ class Filler {
     }
     std::size_t exchange() {
         std::size_t changed = 0;
-        for (const auto i : poor(0.35)) {
+        for (const auto i : poor(kPoor)) {
             fill_progress_poll();
             const Tet t = tets_[i];
-            if (t[0] == t[1] || quality(t) >= 0.35) {
+            if (t[0] == t[1] || quality(t) >= kPoor) {
                 continue;
             }
-            bool done = false;
+            bool done = shave(i);
             for (std::size_t a = 0; a < 4 && !done; ++a) {
                 for (std::size_t b = a + 1; b < 4 && !done; ++b) {
                     done = remove_edge(t[a], t[b]);
@@ -1489,6 +1513,11 @@ class Filler {
             }
             for (std::size_t k = 0; k < 4 && !done; ++k) {
                 done = split_face(i, t[k]);
+            }
+            for (std::size_t a = 0; a < 4 && !done; ++a) {
+                for (std::size_t b = 0; b < 4 && !done; ++b) {
+                    done = a != b && merge(t[a], t[b]);
+                }
             }
             changed += done ? 1U : 0U;
         }
@@ -1498,7 +1527,7 @@ class Filler {
     bool remove_edge(std::uint32_t a, std::uint32_t b) {
         std::vector<std::uint32_t> ring_tets;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> links;
-        double before = 1.0;
+        double before = 0.0;
         for (const auto i : star_[a]) {
             const Tet& t = tets_[i];
             const auto at_a = std::find(t.begin(), t.end(), a) - t.begin();
@@ -1528,7 +1557,7 @@ class Filler {
             }
             links.emplace_back(rest[0], rest[1]);
             ring_tets.push_back(i);
-            before = std::min(before, quality(t));
+            before += cost(t);
         }
         const std::size_t n = links.size();
         if (n < 3 || n > 8) {
@@ -1550,31 +1579,26 @@ class Filler {
         if (ring.size() != n) {
             return false;
         }
-        // Best triangulation of the ring by its worst pair of tetrahedra.
-        const auto pair_quality = [&](std::size_t i, std::size_t j, std::size_t k) {
-            return std::min(quality({ring[i], ring[j], ring[k], b}),
-                            quality({ring[i], ring[k], ring[j], a}));
+        // Cheapest triangulation of the ring.
+        const auto pair_cost = [&](std::size_t i, std::size_t j, std::size_t k) {
+            return cost({ring[i], ring[j], ring[k], b}) + cost({ring[i], ring[k], ring[j], a});
         };
         std::array<std::array<double, 8>, 8> best{};
         std::array<std::array<std::size_t, 8>, 8> cut{};
-        for (std::size_t i = 0; i + 1 < n; ++i) {
-            best[i][i + 1] = 1.0;
-        }
         for (std::size_t span = 2; span < n; ++span) {
             for (std::size_t i = 0; i + span < n; ++i) {
                 const std::size_t k = i + span;
-                best[i][k] = -1.0;
+                best[i][k] = kInf;
                 for (std::size_t j = i + 1; j < k; ++j) {
-                    const double q =
-                        std::min({best[i][j], best[j][k], pair_quality(i, j, k)});
-                    if (q > best[i][k]) {
+                    const double q = best[i][j] + best[j][k] + pair_cost(i, j, k);
+                    if (q < best[i][k]) {
                         best[i][k] = q;
                         cut[i][k] = j;
                     }
                 }
             }
         }
-        if (best[0][n - 1] <= before + 1e-3) {
+        if (best[0][n - 1] >= 0.99 * before) {
             return false;
         }
         std::vector<Tet> fresh;
@@ -1621,30 +1645,113 @@ class Filler {
         if (other == kNone) {
             return false;
         }
-        const double before = std::min(quality(t), quality(tets_[other]));
+        const double before = cost(t) + cost(tets_[other]);
         std::vector<Tet> fresh;
-        double after = 1.0;
+        double after = 0.0;
         for (std::size_t k = 0; k < 3; ++k) {
             Tet s = t; // same orientation as t, with one face node replaced by the far node
             *std::find(s.begin(), s.end(), f[k]) = far;
             fresh.push_back(s);
-            after = std::min(after, quality(s));
+            after += cost(s);
         }
-        if (after <= before + 1e-3) {
+        if (after >= 0.99 * before) {
             return false;
         }
         replace({i, other}, fresh);
         return true;
     }
+    // Takes out a volume node by moving it onto a neighbour.
+    bool merge(std::uint32_t from, std::uint32_t into) {
+        if (points_[from].kind != BoundarySupportKind::kUnknown) {
+            return false;
+        }
+        double before = 0.0, after = 0.0;
+        std::vector<Tet> fresh;
+        for (const auto i : star_[from]) {
+            Tet t = tets_[i];
+            before += cost(t);
+            if (std::find(t.begin(), t.end(), into) == t.end()) {
+                *std::find(t.begin(), t.end(), from) = into;
+                if (quality(t) < 0.5 * kPoor) {
+                    return false;
+                }
+                after += cost(t);
+                fresh.push_back(t);
+            }
+        }
+        if (after >= 0.99 * before) {
+            return false;
+        }
+        replace(std::vector<std::uint32_t>(star_[from]), fresh);
+        return true;
+    }
+    // Two tetrahedra meet at this facet.
+    [[nodiscard]] bool shared(std::uint32_t a, std::uint32_t b, std::uint32_t c) const {
+        std::size_t n = 0;
+        for (const auto j : star_[a]) {
+            const Tet& s = tets_[j];
+            n += std::find(s.begin(), s.end(), b) != s.end() &&
+                         std::find(s.begin(), s.end(), c) != s.end()
+                     ? 1U
+                     : 0U;
+        }
+        return n > 1;
+    }
+    // The outside facets around a node are still on a face of the part.
+    [[nodiscard]] bool skin_holds(std::uint32_t n) {
+        for (const auto j : star_[n]) {
+            const Tet& t = tets_[j];
+            for (std::size_t k = 0; k < 4; ++k) {
+                const std::array<std::uint32_t, 3> f{t[(k + 1) % 4], t[(k + 2) % 4],
+                                                     t[(k + 3) % 4]};
+                if (t[k] != n && !shared(f[0], f[1], f[2]) && face_under(f) == kNone) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    // Takes off a flat tetrahedron that shows two facets. The two facets under it draw the
+    // same quadrangle with the other diagonal; they must lie on the face as well.
+    bool shave(std::uint32_t i) {
+        const Tet t = tets_[i];
+        if (quality(t) > 0.5 * kPoor || common_face(t) == kNone) {
+            return false;
+        }
+        std::array<std::uint32_t, 4> bare{}, rest{}; // opposite an outside facet, or not
+        std::size_t n = 0, m = 0;
+        for (std::size_t k = 0; k < 4; ++k) {
+            (shared(t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]) ? rest[m++] : bare[n++]) = t[k];
+        }
+        if (n != 2 || held_sides_.contains(pair_key(rest[0], rest[1])) ||
+            face_under({bare[0], bare[1], rest[0]}) == kNone ||
+            face_under({bare[0], bare[1], rest[1]}) == kNone) {
+            return false;
+        }
+        // The other diagonal must not be on the skin already.
+        for (const auto j : star_[bare[0]]) {
+            const Tet& s = tets_[j];
+            if (std::find(s.begin(), s.end(), bare[1]) == s.end()) {
+                continue;
+            }
+            for (const auto v : s) {
+                if (v != bare[0] && v != bare[1] && !shared(bare[0], bare[1], v)) {
+                    return false;
+                }
+            }
+        }
+        replace({i}, {});
+        return true;
+    }
     // Moves single nodes of poor tetrahedra to the best of a fixed set of trial places.
     // Vertex and edge nodes stay; face nodes stay on their face.
     std::size_t move_nodes() {
-        const auto star_worst = [&](std::uint32_t n) {
-            double q = 1.0;
+        const auto star_cost = [&](std::uint32_t n) {
+            double sum = 0.0;
             for (const auto t : star_[n]) {
-                q = std::min(q, quality(tets_[t]));
+                sum += cost(tets_[t]);
             }
-            return q;
+            return sum;
         };
         static const std::array<Vec, 14> ways = [] {
             std::array<Vec, 14> w;
@@ -1659,7 +1766,7 @@ class Filler {
             return w;
         }();
         std::size_t moved = 0;
-        for (const auto i : poor(0.35)) {
+        for (const auto i : poor(kPoor)) {
             fill_progress_poll();
             const Tet t = tets_[i];
             if (t[0] == t[1]) {
@@ -1671,29 +1778,44 @@ class Filler {
                 if (!sliding && point.kind != BoundarySupportKind::kUnknown) {
                     continue;
                 }
-                double best = star_worst(n);
+                double best = star_cost(n);
+                if (best == stuck_[n]) {
+                    continue; // nothing around it changed since it was last tried
+                }
                 for (double step = 0.3 * point.size; step > 0.02 * point.size; step *= 0.5) {
                     const Vec from = point.p;
                     Vec to = from;
                     for (const Vec& way : ways) {
                         Vec p = from + step * way;
                         if (sliding) {
-                            const auto q = on_face(point.id, p);
-                            if (!q) {
+                            // The cells around it stay right way out, so it cannot cross the
+                            // outline, and the outline need not be looked at.
+                            const Flat& flat = flats_[point.id];
+                            if (!flat.normal.isZero()) {
+                                p -= (p - flat.origin).dot(flat.normal) * flat.normal;
+                            } else if (const auto q =
+                                           geom::foot_on_face(cad_, point.id, p, false)) {
+                                p = q->point;
+                            } else {
                                 continue;
                             }
-                            p = q->point;
                         }
                         point.p = p;
-                        const double q = star_worst(n);
-                        if (q > best + 1e-4) {
+                        const double q = star_cost(n);
+                        if (q < 0.999 * best) {
                             best = q;
                             to = p;
                         }
                     }
                     point.p = to;
+                    if (to != from && sliding && flats_[point.id].normal.isZero() &&
+                        !skin_holds(n)) {
+                        point.p = from;
+                        break;
+                    }
                     moved += to != from ? 1U : 0U;
                 }
+                stuck_[n] = star_cost(n);
             }
         }
         return moved;
@@ -1715,13 +1837,6 @@ class Filler {
             }
         }
         out.q_min = worst();
-        if (std::getenv("CF_TRACE")) {
-            for (const Tet& t : tets_) {
-                if (quality(t) < 0.05) {
-                    std::fprintf(stderr, "LOW q %.4f kinds %d%d%d%d face %d kind %d\n", quality(t), (int)points_[t[0]].kind, (int)points_[t[1]].kind, (int)points_[t[2]].kind, (int)points_[t[3]].kind, (int)common_face(t), common_face(t) == kNone ? -1 : (int)topo_.faces[common_face(t)].kind);
-                }
-            }
-        }
         out.h_min = size_.least();
         if (out.tets.empty()) {
             out.refused = "no tetrahedron lies inside the part";
@@ -1751,11 +1866,12 @@ class Filler {
     std::vector<std::uint32_t> single_{0}, no_faces_;
     std::vector<Point> points_;
     std::vector<Segment> segments_;
+    std::unordered_set<std::uint64_t> held_sides_;
     std::size_t n_surface_ = 0;
-    std::map<std::array<std::uint32_t, 3>, std::pair<int, double>> dbg_;
     std::vector<Tet> all_;
     std::vector<Tet> tets_;
     std::vector<std::vector<std::uint32_t>> star_; // tetrahedra around every node
+    std::vector<double> stuck_; // cost around every node when moving it last came to its end
     std::vector<std::array<std::uint32_t, 3>> facets_;
     FillProgressScope progress_;
 };

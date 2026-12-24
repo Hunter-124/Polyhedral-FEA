@@ -172,10 +172,12 @@ project_point_on_face(const CadModel& model, std::uint32_t face_id, const Eigen:
 /// The nearest point of a face's own surface, only when it lies inside the face's outline.
 /// Outside there is no answer, so nothing is spent on the distance to the outline. Exact
 /// for planes, cylinders, cones, spheres and tori; other surfaces go through
-/// `project_point_on_face`, which then also answers for points outside.
+/// `project_point_on_face`, which then also answers for points outside. With `trimmed`
+/// false the outline of an exact surface is not looked at.
 [[nodiscard]] std::optional<ProjectResult> foot_on_face(const CadModel& model,
                                                         std::uint32_t face_id,
-                                                        const Eigen::Vector3d& p);
+                                                        const Eigen::Vector3d& p,
+                                                        bool trimmed = true);
 
 /// Project onto one stable nondegenerate CadEdge::id.
 [[nodiscard]] std::optional<ProjectResult>

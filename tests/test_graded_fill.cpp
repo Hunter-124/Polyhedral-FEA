@@ -446,9 +446,12 @@ TEST_CASE("a mirror-symmetric CAD part ships a mirror-symmetric mesh",
             REQUIRE(frame.plane[static_cast<std::size_t>(axis)] ==
                     c.plane[static_cast<std::size_t>(axis)]);
         }
+        // The lattice only: the conforming fill gives up the mirror to hold the corners.
+        polymesh::mesh::FillOptions lattice;
+        lattice.conforming = false;
         const auto vol = polymesh::pipeline::volume_mesh(
             model, c.h, polymesh::pipeline::VolumeMesher::kGradedTet, /*skin_layers=*/2,
-            c.feature_refine);
+            c.feature_refine, {}, 0.0, 0.0, 0, 0, 0, {}, {}, {}, lattice);
         REQUIRE_FALSE(vol.mesh.elements.empty());
         std::vector<std::array<std::uint32_t, 4>> tets;
         tets.reserve(vol.mesh.elements.size());

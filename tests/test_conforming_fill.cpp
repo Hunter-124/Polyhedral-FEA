@@ -117,7 +117,18 @@ TEST_CASE("conforming fill holds the part at sizes far above its details",
                             Case{"sphere", 5.0, kPi * 4000.0 / 3.0, 0.06},
                             Case{"torus", 4.0, 2.0 * kPi * kPi * 500.0, 0.06},
                             Case{"cylinder", 5.0, kPi * 1920.0, 0.04},
-                            Case{"filleted", 6.0, 5949.835, 0.01});
+                            Case{"filleted", 6.0, 5949.835, 0.01},
+                            // Slanted walls, sharp inner corners and a slot in a thin plate.
+                            Case{"notched_plate", 4.5, 764.4424, 0.005},
+                            Case{"notched_plate", 2.0, 764.4424, 0.005},
+                            // Three walls that meet in one inner corner.
+                            Case{"stepped_block", 9.0, 39313.4095, 1e-6},
+                            Case{"stepped_block", 4.0, 39313.4095, 1e-6},
+                            // A rounding that runs into two faces without an angle.
+                            Case{"filleted_shaft", 8.0, 12836.9177, 0.03},
+                            Case{"filleted_shaft", 3.0, 12836.9177, 0.03},
+                            Case{"quarter_tube", 8.0, kPi * 9000.0, 0.01},
+                            Case{"quarter_tube", 3.0, kPi * 9000.0, 0.01});
     CAPTURE(c.part, c.h_mm);
     const Part part = load(c.part);
     const double h = 1e-3 * c.h_mm;
@@ -218,4 +229,24 @@ TEST_CASE("conforming fill refuses a mesh past the element limit before the firs
     CHECK_FALSE(mesh.ok);
     CHECK(mesh.rounds <= 1);
     CHECK(mesh.refused.find("limit of 300 elements") != std::string::npos);
+}
+
+// The solver's point-in-face ray lost a crossing for scattered points on a line to a corner.
+// They were then projected to the outline, millimetres away.
+TEST_CASE("a point well inside a flat face projects onto itself", "[conforming_fill][geom]") {
+    const Part part = load("notched_plate");
+    double worst = 0.0;
+    for (int i = 0; i <= 400; ++i) {
+        for (int j = 0; j <= 120; ++j) {
+            const Vec p(1e-3 * (20.5 + 6.5 * i / 400.0), 1e-3 * (13.4 + 2.0 * j / 120.0), 0.0);
+            double nearest = std::numeric_limits<double>::infinity();
+            for (const auto& face : part.topo.faces) {
+                if (const auto q = polymesh::geom::project_point_on_face(part.cad, face.id, p)) {
+                    nearest = std::min(nearest, q->distance);
+                }
+            }
+            worst = std::max(worst, nearest);
+        }
+    }
+    CHECK(worst < 1e-9);
 }

@@ -60,6 +60,60 @@ bool outside_solid(const geom::TriSurface& surface, const MirrorFrame* mirror,
     return (p - cp.point).dot(n) > 0.0;
 }
 
+// Projecting onto a crease before longest-edge bisection distorts the
+// parents and propagates splits through the protected feature band. Keep
+// those parents regular, as for CAD. Single-sided seams have zero angle.
+bool project_before_refinement(const BoundaryProjectionContext* projection,
+                               std::span<const geom::SharpEdge> features) {
+    return projection == nullptr &&
+           std::none_of(features.begin(), features.end(),
+                        [](const auto& edge) { return edge.dihedral > 0.0; });
+}
+
+void project_lattice(const geom::TriSurface& surface,
+                     std::span<const geom::SharpEdge> features,
+                     BoundaryProjectionContext* projection, const MirrorFrame* mirror,
+                     double hc, GradedTetFillOutput& out) {
+    std::vector<std::uint32_t> pre_snap = tet_boundary_nodes(out.mesh.tets, out.mesh.nodes);
+    if (!pre_snap.empty()) {
+        std::unordered_set<std::uint32_t> bset(pre_snap.begin(), pre_snap.end());
+        std::vector<std::size_t> skin_tets;
+        for (std::size_t ti = 0; ti < out.mesh.tets.size(); ++ti) {
+            fill_progress_poll(ti, out.mesh.tets.size());
+            const auto& n = out.mesh.tets[ti];
+            if (bset.count(n[0]) || bset.count(n[1]) || bset.count(n[2]) || bset.count(n[3])) {
+                skin_tets.push_back(ti);
+            }
+        }
+        const double vol_eps = 1e-14 * hc * hc * hc;
+        const TetInversionCells inversion_cells{out.mesh.tets, skin_tets, vol_eps};
+        snap_boundary_nodes(
+            surface, out.mesh.nodes, pre_snap, hc,
+            [&](std::set<std::uint32_t>& offenders) {
+                for (const auto ti : skin_tets) {
+                    fill_progress_poll();
+                    const auto& n = out.mesh.tets[ti];
+                    const double v =
+                        tet_signed_volume(out.mesh.nodes[n[0]], out.mesh.nodes[n[1]],
+                                          out.mesh.nodes[n[2]], out.mesh.nodes[n[3]]);
+                    if (v > vol_eps) {
+                        continue;
+                    }
+                    offenders.insert(n.begin(), n.end());
+                }
+            },
+            /*max_move_frac=*/1.05, /*passes=*/5, features, {}, {},
+            /*defer_coupled=*/false, projection, {}, mirror, &inversion_cells);
+        for (auto& n : out.mesh.tets) {
+            const double v = tet_signed_volume(out.mesh.nodes[n[0]], out.mesh.nodes[n[1]],
+                                               out.mesh.nodes[n[2]], out.mesh.nodes[n[3]]);
+            if (v < 0.0) {
+                std::swap(n[1], n[2]);
+            }
+        }
+    }
+}
+
 /// Classify the bbox lattice, fuse the grading marks, emit the coarse lattice
 /// into `out.mesh` and refine it by multi-level LEB (ADR-0018). Fills the
 /// grading fields of `out`; returns the mirror-symmetrised classification.
@@ -464,7 +518,6 @@ build_graded_lattice(const geom::TriSurface& surface, const Eigen::Vector3d& bbo
             return;
         }
         LocalRefineStats st;
-        // Keep regular parents until the requested local levels exist.
         auto refined = local_refine_tets(std::move(out.mesh.nodes), std::move(out.mesh.tets),
                                          marked, &st, nullptr, mirror);
         out.mesh.nodes = std::move(refined.nodes);
@@ -473,6 +526,15 @@ build_graded_lattice(const geom::TriSurface& surface, const Eigen::Vector3d& bbo
     };
 
     if (out.n_fine_cells > 0) {
+        // On triangle surfaces the stair-step lattice has interior corners
+        // close to the wall. Project its skin before bisecting: otherwise
+        // mid-edge nodes land between those corners and the surface and
+        // block one another during the inversion-safe snap. Exact CAD needs
+        // regular parents until classification and local refinement finish.
+        if (project_before_refinement(projection, features)) {
+            progress.set_phase("projection");
+            project_lattice(surface, features, nullptr, mirror, hc, out);
+        }
         run_leb_for_min_level(1);
         if (any_l2) {
             run_leb_for_min_level(2);
@@ -488,8 +550,8 @@ build_graded_lattice(const geom::TriSurface& surface, const Eigen::Vector3d& bbo
     return classification;
 }
 
-/// Record the regular lattice spacing, then snap the refined lattice's free
-/// surface once at the field's resolution.
+/// Record the refined spacing before the remaining boundary moves.
+/// A tessellated skin with refinement was already projected before LEB.
 void project_refined_lattice(GradedFillState& s) {
     const geom::TriSurface& surface = s.surface;
     const std::span<const geom::SharpEdge> features = s.features;
@@ -500,8 +562,8 @@ void project_refined_lattice(GradedFillState& s) {
     const double hc = s.hc;
     progress.set_cells(0, out.mesh.tets.size());
     progress.set_phase("projection");
-    // The regular parent/LEB spacing, before any CAD projection. A corner
-    // driven through 95% of this spacing toward its neighbour must be merged,
+    // Measure the shortest incident edge before snapping the new nodes.
+    // A corner driven through 95% of this spacing toward its neighbour must be merged,
     // not left on the snap ladder's last near-coincident retreat.
     std::vector<double>& original_spacing = s.original_spacing;
     original_spacing.assign(out.mesh.nodes.size(), std::numeric_limits<double>::infinity());
@@ -516,50 +578,8 @@ void project_refined_lattice(GradedFillState& s) {
         }
     }
 
-    // Project at the field's resolution, not at the background resolution.
-    // Warping coarse parents first leaves their locally refined children with
-    // unrecoverable boundary slivers at tightly curved seating surfaces.
-    {
-        std::vector<std::uint32_t> pre_snap =
-            tet_boundary_nodes(out.mesh.tets, out.mesh.nodes);
-        if (!pre_snap.empty()) {
-            std::unordered_set<std::uint32_t> bset(pre_snap.begin(), pre_snap.end());
-            std::vector<std::size_t> skin_tets;
-            for (std::size_t ti = 0; ti < out.mesh.tets.size(); ++ti) {
-                fill_progress_poll(ti, out.mesh.tets.size());
-                const auto& n = out.mesh.tets[ti];
-                if (bset.count(n[0]) || bset.count(n[1]) || bset.count(n[2]) ||
-                    bset.count(n[3])) {
-                    skin_tets.push_back(ti);
-                }
-            }
-            const double vol_eps = 1e-14 * hc * hc * hc;
-            const TetInversionCells inversion_cells{out.mesh.tets, skin_tets, vol_eps};
-            snap_boundary_nodes(
-                surface, out.mesh.nodes, pre_snap, hc,
-                [&](std::set<std::uint32_t>& offenders) {
-                    for (const auto ti : skin_tets) {
-                        fill_progress_poll();
-                        const auto& n = out.mesh.tets[ti];
-                        const double v =
-                            tet_signed_volume(out.mesh.nodes[n[0]], out.mesh.nodes[n[1]],
-                                              out.mesh.nodes[n[2]], out.mesh.nodes[n[3]]);
-                        if (v > vol_eps) {
-                            continue;
-                        }
-                        offenders.insert(n.begin(), n.end());
-                    }
-                },
-                /*max_move_frac=*/1.05, /*passes=*/5, features, {}, {},
-                /*defer_coupled=*/false, projection, {}, mirror, &inversion_cells);
-            for (auto& n : out.mesh.tets) {
-                const double v = tet_signed_volume(out.mesh.nodes[n[0]], out.mesh.nodes[n[1]],
-                                                   out.mesh.nodes[n[2]], out.mesh.nodes[n[3]]);
-                if (v < 0.0) {
-                    std::swap(n[1], n[2]);
-                }
-            }
-        }
+    if (out.n_fine_cells == 0 || !project_before_refinement(projection, features)) {
+        project_lattice(surface, features, projection, mirror, hc, out);
     }
 }
 

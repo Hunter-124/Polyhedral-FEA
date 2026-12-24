@@ -1153,6 +1153,27 @@ static VolumeMeshOutput volume_mesh_impl(
         double band = seed_band;
         double turn_deg = 0.0;
         std::size_t n_thin_seeds = 0;
+        // CAD supplies a size field, so the tessellation-only crease band below
+        // is inactive. Its cell-centre samples can miss a curved rim entirely.
+        // Give the pinning pass enough local vertices via the existing L2 seed
+        // path. Straight edges do not need extra chords to represent them.
+        if (feature_refine && cad_topology) {
+            for (const auto& edge : cad_topology->edges) {
+                // Only refine where the background grid resolves a radius.
+                // Stamping the ends of a sub-grid bore can open its mouths
+                // while leaving the interior filled.
+                if (edge.feature != geom::CadEdgeFeature::kSharp ||
+                    edge.kappa_samples.size() != edge.samples.size()) {
+                    continue;
+                }
+                for (std::size_t i = 0; i < edge.samples.size(); ++i) {
+                    const double curvature = edge.kappa_samples[i];
+                    if (curvature > 0.0 && graded_h * curvature <= 1.0) {
+                        seeds.push_back(edge.samples[i]);
+                    }
+                }
+            }
+        }
         if (feature_refine && !graded_field) {
             edges = geom::detect_sharp_edges(model.surface, 30.0);
             if (!edges.empty()) {

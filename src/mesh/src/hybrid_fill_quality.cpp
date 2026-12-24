@@ -360,10 +360,28 @@ void relax_interior_slivers(GradedFillState& s) {
                     break;
                 }
             }
+            // On a skew star the centroid can lie beyond a nearly flat face.
+            // Try bounded steps along incident edges instead. Only the best
+            // strictly improving move survives, with every boundary node fixed.
+            if (!kept) {
+                double best = before;
+                Eigen::Vector3d chosen = saved;
+                for (const auto other : nbrs[ni]) {
+                    const Eigen::Vector3d delta = out.mesh.nodes[other] - saved;
+                    for (double omega = 0.25; omega >= 1.0 / 64.0; omega *= 0.5) {
+                        out.mesh.nodes[ni] = saved + omega * delta;
+                        const double after = worst_incident(ni);
+                        if (after > best) {
+                            best = after;
+                            chosen = out.mesh.nodes[ni];
+                            kept = true;
+                        }
+                    }
+                }
+                out.mesh.nodes[ni] = chosen;
+            }
             if (kept) {
                 ++n_moved;
-            } else {
-                out.mesh.nodes[ni] = saved;
             }
         }
         if (n_moved == 0) {

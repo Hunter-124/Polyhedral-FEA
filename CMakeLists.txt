@@ -65,6 +65,13 @@ if(POLYMESH_WITH_CUDA)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 endif()
 
+# A fused multiply-add rounds once instead of twice. Whether a compiler makes one from
+# a * b + c depends on its default instruction set (Ubuntu's amd64v3 GCC does, Clang does
+# not), and the last digit can decide which elements a mesh gets. MSVC does not by default.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
+endif()
+
 # Shared warning flags; every target links this. CXX-only: nvcc mis-parses host -W flags.
 # POLYMESH_WERROR stays ON for CI and releases; only CI's libc++ determinism
 # build turns it off, because libc++ raises an unrelated -Wconversion set.

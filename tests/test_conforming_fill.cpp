@@ -332,6 +332,10 @@ TEST_CASE("conforming fill meshes a part that touches itself", "[conforming_fill
     const auto c = GENERATE(
         // A pin that rests in a wider bore: the two round faces touch along one line.
         Touch{{"pin_on_line", 4.0, 0.0, 0.0}, true, 1},
+        // A channel that runs out through the top of its block at 7 degrees and leaves a wedge
+        // as sharp. Flat cells remain on the top face beside the corners of the wedge.
+        Touch{{"ramped_channel", 1.8, 11395.494, 1e-3}, true, 1},
+        Touch{{"ramped_channel", 1.6, 11395.494, 1e-3}, true, 1},
         // Two blocks that share one edge, stored once with each of them.
         Touch{{"boxes_on_edge", 5.0, 8000.0, 1e-9}, false, 2},
         // A pin that touches the edge of its plate in one point. The rim between them is

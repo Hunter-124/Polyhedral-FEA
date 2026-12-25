@@ -2451,7 +2451,7 @@ class Filler {
             if (t[0] == t[1] || quality(t) >= kPoor) {
                 continue;
             }
-            bool done = shave(i);
+            bool done = shave(i) || peel(i);
             for (std::size_t a = 0; a < 4 && !done; ++a) {
                 for (std::size_t b = a + 1; b < 4 && !done; ++b) {
                     done = remove_edge(t[a], t[b]);
@@ -2466,7 +2466,8 @@ class Filler {
                 }
             }
             if (!done && quality(t) < kNearlyFlat) {
-                done = divide(t, 0, 1, 2, 3) || divide(t, 0, 2, 1, 3) || divide(t, 0, 3, 1, 2);
+                done = divide(t, 0, 1, 2, 3) || divide(t, 0, 2, 1, 3) ||
+                       divide(t, 0, 3, 1, 2) || cut_at_middle(t);
             }
             changed += done ? 1U : 0U;
         }
@@ -2697,6 +2698,45 @@ class Filler {
         replace(old, fresh);
         return true;
     }
+    // Three nodes of a flat tetrahedron in one line, as on a sharp edge: whatever spans from
+    // the first to the last is cut at the middle one, and the flat cell is gone.
+    bool cut_at_middle(const Tet& t) {
+        for (std::size_t k = 0; k < 64; ++k) {
+            const std::uint32_t a = t[k / 16], b = t[k / 4 % 4], c = t[k % 4];
+            if (a >= c || b == a || b == c) {
+                continue;
+            }
+            const Vec along = points_[c].p - points_[a].p, off = points_[b].p - points_[a].p;
+            const double at = off.dot(along) / along.squaredNorm();
+            if (at < 0.02 || at > 0.98 || (off - at * along).norm() > 1e-6 * along.norm() ||
+                held_sides_.contains(pair_key(a, c))) {
+                continue;
+            }
+            std::vector<std::uint32_t> old;
+            std::vector<Tet> fresh;
+            double before = 0.0, after = 0.0;
+            for (const auto i : star_[a]) {
+                const Tet& s = tets_[i];
+                if (std::find(s.begin(), s.end(), c) == s.end()) {
+                    continue;
+                }
+                old.push_back(i);
+                before += cost(s);
+                if (std::find(s.begin(), s.end(), b) == s.end()) {
+                    for (const auto end : {a, c}) {
+                        fresh.push_back(s);
+                        *std::find(fresh.back().begin(), fresh.back().end(), end) = b;
+                        after += cost(fresh.back());
+                    }
+                }
+            }
+            if (after < 0.99 * before) {
+                replace(old, fresh);
+                return true;
+            }
+        }
+        return false;
+    }
     // Two tetrahedra meet at this facet.
     [[nodiscard]] bool shared(std::uint32_t a, std::uint32_t b, std::uint32_t c) const {
         std::size_t n = 0;
@@ -2759,6 +2799,75 @@ class Filler {
             }
         }
         replace({i}, {});
+        return true;
+    }
+    // Takes off a stack of flat tetrahedra on one face. Taken off one by one, each would leave
+    // a facet of the next one sticking out.
+    bool peel(std::uint32_t first) {
+        std::vector<std::uint32_t> stack{first};
+        const auto in_stack = [&](std::uint32_t i) {
+            return std::find(stack.begin(), stack.end(), i) != stack.end();
+        };
+        const auto has = [&](std::uint32_t i, std::uint32_t n) {
+            return std::find(tets_[i].begin(), tets_[i].end(), n) != tets_[i].end();
+        };
+        std::vector<std::array<std::uint32_t, 3>> bared;
+        for (std::size_t at = 0; at < stack.size(); ++at) {
+            const Tet t = tets_[stack[at]];
+            if (quality(t) >= kNearlyFlat || stack.size() > 32) {
+                return false;
+            }
+            for (std::size_t k = 0; k < 4; ++k) {
+                const std::array<std::uint32_t, 3> f{t[(k + 1) % 4], t[(k + 2) % 4],
+                                                     t[(k + 3) % 4]};
+                for (const auto j : star_[f[0]]) {
+                    if (in_stack(j) || !has(j, f[1]) || !has(j, f[2])) {
+                        continue;
+                    }
+                    if (quality(tets_[j]) < kNearlyFlat) {
+                        stack.push_back(j);
+                    } else if (face_under(f) == kNone) {
+                        return false;
+                    } else {
+                        bared.push_back(f);
+                    }
+                }
+            }
+        }
+        // The skin without the stack: two facets at every side, or no more than before where
+        // it touches itself, and no edge of the part lost.
+        const auto facets_at = [&](std::uint32_t u, std::uint32_t v, bool all) {
+            std::map<std::uint32_t, int> uses;
+            for (const auto j : star_[u]) {
+                if ((all || !in_stack(j)) && has(j, v)) {
+                    for (const auto w : tets_[j]) {
+                        uses[w] += w != u && w != v ? 1 : 0;
+                    }
+                }
+            }
+            return std::count_if(uses.begin(), uses.end(),
+                                 [](const auto& use) { return use.second == 1; });
+        };
+        for (const auto& f : bared) {
+            for (std::size_t k = 0; k < 3; ++k) {
+                const std::uint32_t u = f[k], v = f[(k + 1) % 3];
+                if (facets_at(u, v, false) >
+                    std::max<std::ptrdiff_t>(2, facets_at(u, v, true))) {
+                    return false;
+                }
+            }
+        }
+        for (const auto i : stack) {
+            for (std::size_t a = 0; a < 4; ++a) {
+                for (std::size_t b = a + 1; b < 4; ++b) {
+                    const std::uint32_t u = tets_[i][a], v = tets_[i][b];
+                    if (held_sides_.contains(pair_key(u, v)) && facets_at(u, v, false) == 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        replace(stack, {});
         return true;
     }
     // Moves single nodes of poor tetrahedra to the best of a fixed set of trial places.

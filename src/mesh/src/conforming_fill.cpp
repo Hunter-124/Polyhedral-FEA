@@ -1502,7 +1502,7 @@ class Filler {
             const double s = size_(mid);
             if (c.side > 1.5 * 1.1 *
                              std::max(s - kGrowth * 0.6 * c.side * (c.side > 4.0 * s), 0.0) &&
-                c.side > 1.5 * 1.1 * size_.least()) {
+                c.side > 1.5 * 1.1 * std::min(s, size_.least())) {
                 const double half = 0.5 * c.side;
                 for (int k = 0; k < 8; ++k) {
                     stack.push_back({c.at + half * Vec(k & 1, k >> 1 & 1, k >> 2 & 1), half});

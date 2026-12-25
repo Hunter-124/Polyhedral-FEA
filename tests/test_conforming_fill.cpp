@@ -231,6 +231,46 @@ TEST_CASE("conforming fill holds the part at sizes far above its details",
     }
 }
 
+TEST_CASE("a small size asked for at one place holds inside the part too",
+          "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const Part part = load("cylinder"); // radius 8, length 30
+    const auto surface = part.cad.tessellate(8e-5, 0.2);
+    Eigen::AlignedBox3d box;
+    for (const Vec& v : surface.vertices) {
+        box.extend(v);
+    }
+    constexpr double kH = 4e-3;
+    constexpr double kSmall = 5e-4;
+    const Vec at(box.center().x(), box.center().y(), box.min().z()); // the middle of one end
+    const auto size = [&](const Vec& p) {
+        return kSmall + 0.5 * std::max(0.0, (p - at).norm() - 2e-3);
+    };
+    const auto mesh =
+        polymesh::mesh::conforming_tet_fill(part.cad, part.topo, surface, kH, size, 400000);
+    REQUIRE(mesh.refused.empty());
+    std::size_t small = 0;
+    double worst = 0.0;
+    for (const auto& t : mesh.tets) {
+        const Vec mid =
+            0.25 * (mesh.nodes[t[0]] + mesh.nodes[t[1]] + mesh.nodes[t[2]] + mesh.nodes[t[3]]);
+        double longest = 0.0;
+        for (std::size_t i = 0; i < 4; ++i) {
+            for (std::size_t j = i + 1; j < 4; ++j) {
+                longest = std::max(longest, (mesh.nodes[t[i]] - mesh.nodes[t[j]]).norm());
+            }
+        }
+        small += size(mid) <= kSmall ? 1 : 0;
+        worst = std::max(worst, longest / std::min(kH, size(mid)));
+    }
+    // Half a ball of radius 2 mm. Elements of the full size below the fine face were nine
+    // times too long.
+    CHECK(small > 500);
+    CHECK(worst < 2.6);
+}
+
 TEST_CASE("conforming fill gives the same mesh every time", "[conforming_fill]") {
     if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
         SKIP("needs OpenCASCADE and Geogram");

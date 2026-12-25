@@ -55,7 +55,7 @@ constexpr double kPoor = 0.35;       // shape quality below which a tetrahedron 
 constexpr double kNearlyFlat = 0.03; // and below which it encloses next to nothing
 // Where two faces touch, the gap or the wall between them narrows to nothing and no size draws
 // it. Below this share of the size a place started with, it is left as it came out.
-constexpr double kLeaveOpen = 0.05;
+constexpr double kLeaveOpen = 0.02;
 constexpr double kOpenArea = 0.25; // share of a face, and of the part, such places may cost
 constexpr double kOpenVolume = 0.01;
 constexpr int kMaxRounds = 24;     // layouts of the whole surface
@@ -2994,6 +2994,7 @@ class Filler {
         }
         if (!(out.q_min > 0.0)) {
             out.refused = "a flat tetrahedron could not be repaired";
+            out.unsettled = true; // another size places the nodes there differently
             return;
         }
         out.refused = whole();

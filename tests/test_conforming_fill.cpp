@@ -9,6 +9,7 @@
 #include "geom/step.hpp"
 #include "mesh/conforming_fill.hpp"
 #include "mesh/geogram_clip.hpp"
+#include "pipeline/scene.hpp"
 
 #include <Eigen/Geometry>
 #include <catch2/catch_test_macros.hpp>
@@ -513,4 +514,20 @@ TEST_CASE("conforming fill keeps the edge between a cone and a sphere", "[confor
     REQUIRE(mesh.ok);
     CHECK(mesh.rounds == 1);
     CHECK(mesh.q_min > 0.05);
+}
+
+// The layout depends on the unit and on the size field around a part's details, so a fill that
+// succeeds by itself can still be refused when a caller asks for the finished mesh.
+TEST_CASE("the finished mesh keeps the edges of a shallow ramp", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const double h = GENERATE(2.5, 2.0);
+    const auto model =
+        polymesh::pipeline::Model::load("tests/fixtures/conforming/ramped_channel.step");
+    const auto mesh = polymesh::pipeline::volume_mesh(
+        model, h, polymesh::pipeline::VolumeMesher::kGradedTet, 2, /*feature_refine=*/true);
+    CAPTURE(h, mesh.conforming_refused, mesh.mesher_note);
+    REQUIRE(mesh.conforming);
+    CHECK(mesh.mesh.elements.size() < 40000);
 }

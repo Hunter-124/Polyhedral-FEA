@@ -912,6 +912,7 @@ struct BrepFaceIndex {
         case GeomAbs_BSplineSurface:
         case GeomAbs_SurfaceOfExtrusion:
         case GeomAbs_SurfaceOfRevolution:
+        case GeomAbs_OffsetSurface: // the inside of a shelled fillet
             known = spline_foot(f, p, u, v);
             if (!known) {
                 return std::nullopt;

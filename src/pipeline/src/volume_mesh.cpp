@@ -1258,6 +1258,13 @@ volume_mesh_impl(const Model& model, double h, VolumeMesher mesher, int skin_lay
                         std::format(", {} faces left out as steps under {:.3g} m",
                                     fill.absorbed_faces.size(), 0.05 * size);
                 }
+                if (!fill.left_open.empty()) {
+                    const Eigen::Vector3d& at = fill.left_open.front();
+                    out.mesher_note += std::format(
+                        ", {} places where faces touch are drawn only down to the smallest "
+                        "size, the first near ({:.4g}, {:.4g}, {:.4g}) m",
+                        fill.left_open.size(), at.x(), at.y(), at.z());
+                }
             }
         }
         if (!out.conforming) {

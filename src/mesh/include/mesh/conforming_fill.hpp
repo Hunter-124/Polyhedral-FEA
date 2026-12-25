@@ -40,6 +40,9 @@ struct ConformingFillOutput {
     double q_min = 0.0;             ///< smallest tetrahedron shape quality
     /// CAD faces without a facet: steps in the skin far lower than an element.
     std::vector<std::uint32_t> absorbed_faces;
+    /// Places where two faces touch, so that no element size draws the gap or the wall between
+    /// them. The mesh holds the part everywhere else.
+    std::vector<Eigen::Vector3d> left_open;
 };
 
 /// `surface` is a tessellation of `cad`, used only to tell inside from outside.

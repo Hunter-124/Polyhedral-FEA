@@ -21,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <numbers>
+#include <numeric>
 #include <set>
 #include <string>
 #include <utility>
@@ -126,7 +127,13 @@ TEST_CASE("conforming fill holds the part at sizes far above its details",
         Case{"filleted_shaft", 8.0, 12836.9177, 0.03},
         Case{"filleted_shaft", 3.0, 12836.9177, 0.03},
         Case{"quarter_tube", 8.0, kPi * 9000.0, 0.01},
-        Case{"quarter_tube", 3.0, kPi * 9000.0, 0.01});
+        Case{"quarter_tube", 3.0, kPi * 9000.0, 0.01},
+        // A wall that narrows to nothing where a hole touches the outside.
+        Case{"hole_on_edge", 5.0, 40.0 * 20.0 * 8.0 - kPi * 128.0, 0.01},
+        // An engraved mark with a wall smaller than a tenth of the element size.
+        Case{"shallow_mark", 9.0, 24.0 * 16.0 * 6.0 - 0.6, 1e-6},
+        // The inside of a shelled part, whose roundings are offset surfaces.
+        Case{"shelled_box", 6.0, 1904.2111, 0.02});
     CAPTURE(c.part, c.h_mm);
     const Part part = load(c.part);
     const double h = 1e-3 * c.h_mm;
@@ -159,11 +166,31 @@ TEST_CASE("conforming fill holds the part at sizes far above its details",
     const auto facets = skin(mesh);
     double off = 0.0;
     std::set<std::pair<std::uint32_t, std::uint32_t>> sides;
+    std::vector<Eigen::AlignedBox3d> boxes;
+    for (const auto& face : part.topo.faces) {
+        boxes.emplace_back();
+        for (const Vec& sample : face.samples) {
+            boxes.back().extend(sample);
+        }
+    }
     const auto check = [&](const Vec& p, double length) {
         double nearest = std::numeric_limits<double>::infinity();
+        // The foot on any face is a point of the part, so it is never nearer than the nearest
+        // one.
         for (const auto& face : part.topo.faces) {
-            if (const auto q = polymesh::geom::project_point_on_face(part.cad, face.id, p)) {
+            if (boxes[face.id].exteriorDistance(p) > length) {
+                continue;
+            }
+            if (const auto q = polymesh::geom::foot_on_face(part.cad, face.id, p)) {
                 nearest = std::min(nearest, q->distance);
+            }
+        }
+        if (nearest > 0.1 * length) {
+            for (const auto& face : part.topo.faces) {
+                if (const auto q =
+                        polymesh::geom::project_point_on_face(part.cad, face.id, p)) {
+                    nearest = std::min(nearest, q->distance);
+                }
             }
         }
         off = std::max(off, nearest / length);
@@ -250,11 +277,87 @@ TEST_CASE("a point well inside a flat face projects onto itself", "[conforming_f
     CHECK(worst < 1e-9);
 }
 
-TEST_CASE("conforming fill gives up early on a gap that narrows to nothing",
+// Where the part touches itself there is a place that no size draws. It used to cost the
+// whole part its corners and edges.
+TEST_CASE("conforming fill meshes a part that touches itself", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    constexpr double kPi = std::numbers::pi;
+    struct Touch {
+        Case part;
+        bool open;  // a gap that narrows to nothing
+        int bodies; // what holds together
+    };
+    const auto c = GENERATE(
+        // A pin that rests in a wider bore: the two round faces touch along one line.
+        Touch{{"pin_on_line", 4.0, 0.0, 0.0}, true, 1},
+        // Two blocks that share one edge, stored once with each of them.
+        Touch{{"boxes_on_edge", 5.0, 8000.0, 1e-9}, false, 2},
+        // A pin that touches the edge of its plate in one point. The rim between them is
+        // stored twice, which the CAD kernel calls invalid and cannot repair.
+        Touch{{"doubled_rim", 3.0, 79.476 * 2.3 + 15.46 * 2.4 + kPi * 4.81 * 3.6, 0.03},
+              true,
+              1});
+    CAPTURE(c.part.part);
+    const Part part = load(c.part.part);
+    const auto mesh = fill(part, 1e-3 * c.part.h_mm);
+    CAPTURE(mesh.refused, mesh.rounds, mesh.tets.size(), mesh.q_min);
+    REQUIRE(mesh.ok);
+    CHECK(mesh.left_open.empty() != c.open);
+    CHECK(mesh.q_min > 0.01);
+    CHECK(mesh.tets.size() < 40000);
+    double volume = 0.0;
+    for (const auto& t : mesh.tets) {
+        const double v = tet_volume(mesh, t);
+        REQUIRE(v > 0.0);
+        volume += 1e9 * v;
+    }
+    CAPTURE(volume, c.part.volume_mm3);
+    if (c.part.volume_mm3 > 0.0) {
+        CHECK(std::abs(volume / c.part.volume_mm3 - 1.0) < c.part.volume_tol);
+    }
+    for (const auto& vertex : part.topo.vertices) {
+        CHECK(std::any_of(mesh.nodes.begin(), mesh.nodes.end(),
+                          [&](const Vec& p) { return (p - vertex.position).norm() < 1e-9; }));
+    }
+    // One closed skin, and bodies that only touch share no node.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, int> uses;
+    for (const auto& f : skin(mesh)) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            ++uses[std::minmax(f[k], f[(k + 1) % 3])];
+        }
+    }
+    CHECK(std::all_of(uses.begin(), uses.end(),
+                      [](const auto& use) { return use.second == 2; }));
+    std::vector<std::uint32_t> to(mesh.nodes.size());
+    std::iota(to.begin(), to.end(), 0U);
+    const auto root = [&](std::uint32_t n) {
+        while (to[n] != n) {
+            n = to[n] = to[to[n]];
+        }
+        return n;
+    };
+    for (const auto& t : mesh.tets) {
+        for (const auto n : t) {
+            to[root(n)] = root(t[0]);
+        }
+    }
+    std::set<std::uint32_t> bodies;
+    for (const auto& t : mesh.tets) {
+        bodies.insert(root(t[0]));
+    }
+    CHECK(static_cast<int>(bodies.size()) == c.bodies);
+}
+
+TEST_CASE("conforming fill gives up early on a gap that is narrow all around",
           "[conforming_fill]") {
-    // A pin that rests in a wider bore: the two round faces touch along one line.
-    const Part part = load("pin_in_bore");
-    const auto mesh = fill(part, 1.8e-3);
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    // The bore is only 0.35 mm wider than the pin in it. A mesh would join the two over a
+    // third of the bore.
+    const auto mesh = fill(load("pin_in_bore"), 1.8e-3);
     CHECK_FALSE(mesh.ok);
     CHECK(mesh.rounds <= 8);
     CHECK(mesh.refused.find("close in on each other") != std::string::npos);
@@ -315,7 +418,7 @@ TEST_CASE("the quick foot on a spline face is the nearest point", "[conforming_f
     if (!polymesh::geom::occ_enabled()) {
         SKIP("needs OpenCASCADE");
     }
-    const Part part = load("loft");
+    const Part part = load(GENERATE("loft", "shelled_box"));
     std::size_t compared = 0;
     for (const auto& face : part.topo.faces) {
         if (face.kind == polymesh::geom::CadSurfaceKind::kPlane) {
@@ -331,10 +434,22 @@ TEST_CASE("the quick foot on a spline face is the nearest point", "[conforming_f
             if (exact->support_kind != polymesh::geom::CadSupportKind::kFace) {
                 continue; // the nearest point is on the outline
             }
-            REQUIRE(quick);
-            // The general solver's distance is exact, its point can be micrometres beside it.
-            CHECK(std::abs(quick->distance - exact->distance) < 1e-9);
-            CHECK(std::abs((quick->point - p).norm() - exact->distance) < 1e-9);
+            if (!quick) {
+                // Then the nearest point is on the outline after all.
+                double beside = std::numeric_limits<double>::infinity();
+                for (const auto& edge : part.topo.edges) {
+                    if (const auto on = polymesh::geom::project_point_on_edge(
+                            part.cad, edge.id, exact->point)) {
+                        beside = std::min(beside, on->distance);
+                    }
+                }
+                CHECK(beside < 1e-8);
+                continue;
+            }
+            // The general solver's distance is exact where it finds the nearest point. On an
+            // offset surface it can miss it, and its point can be micrometres beside it.
+            CHECK(quick->distance < exact->distance + 1e-9);
+            CHECK(std::abs((quick->point - p).norm() - quick->distance) < 1e-6);
             ++compared;
         }
     }

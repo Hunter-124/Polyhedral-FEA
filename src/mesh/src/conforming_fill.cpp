@@ -53,9 +53,16 @@ constexpr double kTie =
 constexpr double kShrink = 0.62;     // size factor at a place that did not come out right
 constexpr double kPoor = 0.35;       // shape quality below which a tetrahedron is worked on
 constexpr double kNearlyFlat = 0.03; // and below which it encloses next to nothing
-constexpr int kMaxRounds = 24;       // layouts of the whole surface
-constexpr int kMaxEdgeRounds = 72;   // layouts of the edges alone, which cost next to nothing
-constexpr int kMaxGrowing = 5; // rounds in a row that each refine more places than the last
+// Where two faces touch, the gap or the wall between them narrows to nothing and no size draws
+// it. Below this share of the size a place started with, it is left as it came out.
+constexpr double kLeaveOpen = 0.05;
+constexpr double kOpenArea = 0.25; // share of a face, and of the part, such places may cost
+constexpr double kOpenVolume = 0.01;
+constexpr int kMaxRounds = 24;     // layouts of the whole surface
+constexpr int kMaxEdgeRounds = 72; // layouts of the edges alone, which cost next to nothing
+constexpr int kMaxGrowing = 5;  // rounds in a row that each refine more places than the last
+constexpr int kMaxNotFewer = 3; // whole rounds that refine about as many places as any before
+constexpr std::size_t kFewPlaces = 50; // and more than this
 // A side that turns by one radian bulges by tan(1/4)/2 = 0.128 of its length, the middle of a
 // facet by a sixth. A side across a bore is a third of its length away from the wall or more.
 constexpr double kSideBulge = 0.16;
@@ -63,7 +70,9 @@ constexpr double kSideBulge = 0.16;
 // the longest element side its bend allows.
 constexpr double kLedge = 0.05;
 constexpr double kLedgeOnCurve = 0.2;
-constexpr double kLedgeSides = 5.0; // least element side beside such a step, in its heights
+constexpr double kLedgeSides = 5.0;   // least element side beside such a step, in its heights
+constexpr double kLedgeSlender = 4.0; // a step is at least this many times as long as high
+constexpr double kTinyPatch = 0.2;    // or this small beside the highest step that is left out
 constexpr double kFacetBulge = 0.22;
 // A facet across the seam of two faces: how far it may leave them, in its longest side.
 constexpr double kBridge = 0.06;
@@ -396,13 +405,18 @@ class Filler {
         lift_.assign(topo_.edges.size(), 0.0);
         skew_.assign(topo_.faces.size(), 0.0);
         join_tiny_edges();
+        join_doubled_vertices();
+        join_doubled_edges();
         absorb_ledges();
         drop_merged_vertices();
         index_topology();
         first_sizes();
+        size_.rebuild();
+        started_.emplace(size_);
         std::string open;
         std::size_t last_added = 0;
-        int growing = 0;
+        int growing = 0, not_fewer = 0;
+        std::size_t most_added = 0;
         double streak_least = 0.0; // the smallest size when the current run of growth began
         for (int whole_rounds = 0, edge_rounds = 0;
              whole_rounds < kMaxRounds && edge_rounds < kMaxEdgeRounds;) {
@@ -418,6 +432,7 @@ class Filler {
             }
             fill_progress_phase("conforming_layout", whole_rounds + 1, kMaxRounds);
             const std::size_t before = size_.count();
+            left_open_.clear();
             lay_edges(open);
             const bool edges_settled = size_.count() == before;
             ++(edges_settled ? whole_rounds : edge_rounds);
@@ -448,9 +463,13 @@ class Filler {
                     streak_least = size_.least();
                 }
                 last_added = added;
-                if (growing > kMaxGrowing && size_.least() < 0.5 * streak_least) {
-                    out.refused = "two faces close in on each other without an end at " + open;
-                    return out;
+                if (edges_settled) {
+                    most_added = std::max(most_added, added);
+                    not_fewer += added > kFewPlaces && 10 * added >= 7 * most_added ? 1 : 0;
+                }
+                if ((growing > kMaxGrowing && size_.least() < 0.5 * streak_least) ||
+                    not_fewer > kMaxNotFewer) {
+                    enough_ = true;
                 }
                 continue;
             }
@@ -460,8 +479,10 @@ class Filler {
                 if (size_.count() == before) {
                     refine_flat(out, open);
                 }
-                continue; // where it stayed flat, or what made it undo the repair, is finer
-                          // now
+                if (size_.count() != before) {
+                    continue; // where it stayed flat, or what made it undo the repair, is
+                              // finer now
+                }
             }
             finish(out);
             return out;
@@ -495,6 +516,60 @@ class Filler {
             v = merged_[v];
         }
         return v;
+    }
+
+    // A damaged CAD file, or one with bodies that touch, can hold the same corner or the same
+    // edge twice, one copy on top of the other. Nodes on both would be as close together at
+    // any size, so the two become one.
+    void join_doubled_vertices() {
+        std::vector<std::uint32_t> along_x(topo_.vertices.size());
+        std::iota(along_x.begin(), along_x.end(), 0U);
+        const auto at = [&](std::uint32_t v) -> const Vec& {
+            return topo_.vertices[v].position;
+        };
+        std::sort(along_x.begin(), along_x.end(),
+                  [&](std::uint32_t a, std::uint32_t b) { return at(a).x() < at(b).x(); });
+        const double near = 1e-5 * h_;
+        for (std::size_t i = 0; i < along_x.size(); ++i) {
+            for (std::size_t j = i + 1;
+                 j < along_x.size() && at(along_x[j]).x() - at(along_x[i]).x() <= near; ++j) {
+                if ((at(along_x[j]) - at(along_x[i])).norm() <= near) {
+                    const std::uint32_t a = root(along_x[i]), b = root(along_x[j]);
+                    merged_[std::max(a, b)] = std::min(a, b);
+                }
+            }
+        }
+    }
+    void join_doubled_edges() {
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::vector<std::uint32_t>> between;
+        for (const auto& edge : topo_.edges) {
+            if (held(edge)) {
+                const std::uint32_t a = root(edge.v0), b = root(edge.v1);
+                between[std::minmax(a, b)].push_back(edge.id);
+            }
+        }
+        for (const auto& [ends, edges] : between) {
+            for (std::size_t i = 1; i < edges.size(); ++i) {
+                for (std::size_t j = 0; j < i; ++j) {
+                    if (same_curve(topo_.edges[edges[j]], topo_.edges[edges[i]])) {
+                        for (auto& face : topo_.faces) {
+                            std::replace(face.edge_ids.begin(), face.edge_ids.end(), edges[i],
+                                         edges[j]);
+                        }
+                        topo_.edges[edges[i]].length = 0.0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    [[nodiscard]] bool same_curve(const geom::CadEdge& a, const geom::CadEdge& b) const {
+        const double near = 1e-5 * a.length;
+        return a.length > 0.0 && std::abs(a.length - b.length) <= 1e-3 * a.length &&
+               std::all_of(b.samples.begin(), b.samples.end(), [&](const Vec& p) {
+                   const auto q = geom::project_point_on_edge(cad_, a.id, p);
+                   return q && (q->point - p).norm() <= near;
+               });
     }
 
     // Two bodies joined with a slightly different outline leave a step all along the seam: a
@@ -605,9 +680,17 @@ class Filler {
         if (2.0 * topo_.faces[f].area > kLedge * h_ * around) {
             return 0.0; // too wide on average, which settles nearly every face
         }
-        double width = 0.0;
+        struct Across {
+            std::uint32_t edge = kNone;
+            Vec from = Vec::Zero();
+            OnEdge to;
+        };
+        std::vector<Across> looks; // the direction is looked at in a few places
+        double width = 0.0, longest = 0.0;
+        bool tiny = true;
         for (const auto e : edges) {
             const auto& s = topo_.edges[e].samples;
+            longest = std::max(longest, topo_.edges[e].length);
             for (std::size_t i = 0; i < s.size(); ++i) {
                 OnEdge other;
                 for (const auto o : edges) {
@@ -620,21 +703,31 @@ class Filler {
                 if (other.distance > limit) {
                     return 0.0;
                 }
+                tiny = tiny && other.distance <= kTinyPatch * limit;
                 width = std::max(width, other.distance);
-                if ((4 * i) % s.size() >= 4 || i == 0 || topo_.edges[e].length < 4.0 * limit ||
-                    topo_.edges[other.edge].length < 4.0 * limit) {
-                    continue; // the direction is looked at in a few places
+                if ((4 * i) % s.size() < 4 && i != 0) {
+                    looks.push_back({e, s[i], other});
                 }
-                const std::uint32_t here = beyond(e, f, faces_at),
-                                    there = beyond(other.edge, f, faces_at);
-                if (here == kNone || there == kNone) {
-                    return 0.0;
-                }
-                const auto a = geom::project_point_on_face(cad_, here, s[i]);
-                const auto b = geom::project_point_on_face(cad_, there, other.point);
-                if (!a || !b || a->normal.dot(b->normal) < 0.7) {
-                    return 0.0;
-                }
+            }
+        }
+        if (longest < kLedgeSlender * width && !tiny) {
+            return 0.0; // as wide as it is long: a wall of its own, such as the side of a
+                        // letter
+        }
+        for (const auto& [e, from, to] : looks) {
+            if (topo_.edges[e].length < kLedgeSlender * width ||
+                topo_.edges[to.edge].length < kLedgeSlender * width) {
+                continue; // an end of the step
+            }
+            const std::uint32_t here = beyond(e, f, faces_at),
+                                there = beyond(to.edge, f, faces_at);
+            if (here == kNone || there == kNone) {
+                return 0.0;
+            }
+            const auto a = geom::project_point_on_face(cad_, here, from);
+            const auto b = geom::project_point_on_face(cad_, there, to.point);
+            if (!a || !b || a->normal.dot(b->normal) < 0.7) {
+                return 0.0;
             }
         }
         return width;
@@ -1103,6 +1196,17 @@ class Filler {
             before = next;
         }
     }
+    // Asks for smaller elements at `p`, beside a side of this length. False where that would
+    // go on without an end: the place is then left open.
+    bool lower(const Vec& p, double length) {
+        const double size = kShrink * std::min(length, size_(p));
+        if (enough_ || size < kLeaveOpen * (*started_)(p)) {
+            left_open_.push_back({p, length});
+            return false;
+        }
+        size_.add(p, size);
+        return true;
+    }
     // A segment is certain to be an element side when no other node is inside its ball.
     void check_edges(std::string& open) {
         BoxTree tree;
@@ -1120,8 +1224,7 @@ class Filler {
                     hit = hit ||
                           (i != s.a && i != s.b && (points_[i].p - mid).norm() < 0.99 * r);
                 });
-            if (hit) {
-                size_.add(mid, kShrink * std::min(2.0 * r, size_(mid)));
+            if (hit && lower(mid, 2.0 * r)) {
                 open = place("two edges close together", mid);
             }
         }
@@ -1528,6 +1631,12 @@ class Filler {
             Eigen::AlignedBox3d box(points_[segments_[i].a].p);
             return box.extend(points_[segments_[i].b].p);
         });
+        touching_.clear();
+        for (const Segment& s : segments_) {
+            if (edge_faces_[s.edge].size() > 2) {
+                touching_.insert(pair_key(s.a, s.b));
+            }
+        }
         std::vector<Side> sides;
         sides.reserve(4 * all_.size());
         for (std::uint32_t i = 0; i < all_.size(); ++i) {
@@ -1698,7 +1807,7 @@ class Filler {
                 for (const auto key :
                      {pair_key(f[0], f[1]), pair_key(f[1], f[2]), pair_key(f[0], f[2])}) {
                     const auto it = count.find(key);
-                    if (it != count.end() && it->second > 2) {
+                    if (it != count.end() && it->second > 2 && !touching_.contains(key)) {
                         around[key].push_back(k);
                     }
                 }
@@ -2050,8 +2159,9 @@ class Filler {
             }
         }
         const auto shrink = [&](const Vec& p, double length, const char* what) {
-            size_.add(p, kShrink * std::min(length, size_(p)));
-            open = place(what, p);
+            if (lower(p, length)) {
+                open = place(what, p);
+            }
         };
         for (const auto& s : segments_) {
             if (!sides.contains(pair_key(s.a, s.b)) && !seam(s) && !tip(s)) {
@@ -2063,7 +2173,8 @@ class Filler {
             for (std::size_t k = 0; k < 3; ++k) {
                 // Four facets on one line: the skin touches itself there.
                 const std::uint32_t u = f[k], v = f[(k + 1) % 3];
-                if (u < v && sides.at(pair_key(u, v)) > 2) {
+                if (u < v && sides.at(pair_key(u, v)) > 2 &&
+                    !touching_.contains(pair_key(u, v))) {
                     shrink(0.5 * (points_[u].p + points_[v].p),
                            (points_[u].p - points_[v].p).norm(), "pinch");
                 }
@@ -2141,11 +2252,14 @@ class Filler {
         double bulge = 0.0;
         for (const auto& f : facets_) {
             const auto [face, bridged] = under(f);
-            if (face == kNone) {
-                return "a facet left its face";
-            }
             const Vec &a = points_[f[0]].p, &b = points_[f[1]].p, &c = points_[f[2]].p;
             const double facet = 0.5 * (b - a).cross(c - a).norm();
+            if (face == kNone) {
+                if (left_open_.empty()) {
+                    return "a facet left its face";
+                }
+                continue; // `check` knows the place
+            }
             area[face] += facet;
             if (bridged) { // it counts for one face and lies on others too
                 for (const auto n : f) {
@@ -2169,7 +2283,14 @@ class Filler {
                 slack = 1e-6 * want;
             }
             slack += spare[face.id];
+            if (!left_open_.empty()) {
+                slack += kOpenArea * want;
+            }
             if (std::abs(area[face.id] - want) > slack) {
+                if (!left_open_.empty()) {
+                    return place("two faces close in on each other over a large part of them",
+                                 left_open_.front().first);
+                }
                 return std::format("face {} came out with {:.4g} of its area", face.id,
                                    area[face.id] / want);
             }
@@ -2180,8 +2301,10 @@ class Filler {
                                     points_[t[3]].p);
         }
         const auto part = evaluate_geometry_completeness(cad_, volume);
-        if (part.available && std::abs(volume - part.brep_volume) >
-                                  1.5 * bulge + moved_volume_ + 1e-3 * part.brep_volume) {
+        if (part.available &&
+            std::abs(volume - part.brep_volume) >
+                1.5 * bulge + moved_volume_ +
+                    (left_open_.empty() ? 1e-3 : kOpenVolume) * part.brep_volume) {
             return std::format("the mesh has {:.4g} of the part's volume",
                                volume / part.brep_volume);
         }
@@ -2223,8 +2346,7 @@ class Filler {
                 }
             }
             open = place("a flat tetrahedron", mid);
-            size_.add(mid, kShrink * std::min(longest, size_(mid)));
-            ++out.refined_places;
+            out.refined_places += lower(mid, longest) ? 1U : 0U;
         }
     }
     // Each volume node to the volume-weighted mean of its tetrahedra's circumcentres.
@@ -2342,6 +2464,9 @@ class Filler {
                 for (std::size_t b = 0; b < 4 && !done; ++b) {
                     done = a != b && merge(t[a], t[b]);
                 }
+            }
+            if (!done && quality(t) < kNearlyFlat) {
+                done = divide(t, 0, 1, 2, 3) || divide(t, 0, 2, 1, 3) || divide(t, 0, 3, 1, 2);
             }
             changed += done ? 1U : 0U;
         }
@@ -2509,6 +2634,69 @@ class Filler {
         replace(std::vector<std::uint32_t>(star_[from]), fresh);
         return true;
     }
+    // Four nodes in one plane that all have to stay: a new node goes where the two diagonals
+    // cross, and everything around either diagonal is drawn from there.
+    bool divide(const Tet& t, std::size_t a, std::size_t b, std::size_t c, std::size_t d) {
+        const Vec &pa = points_[t[a]].p, &pb = points_[t[b]].p, &pc = points_[t[c]].p,
+                  &pd = points_[t[d]].p;
+        const Vec u = pb - pa, v = pd - pc, w = pa - pc;
+        const double uu = u.squaredNorm(), uv = u.dot(v), vv = v.squaredNorm();
+        const double det = uu * vv - uv * uv;
+        if (!(det > 1e-6 * uu * vv)) {
+            return false;
+        }
+        const double x = (uv * v.dot(w) - vv * u.dot(w)) / det;
+        const double y = (uu * v.dot(w) - uv * u.dot(w)) / det;
+        if (std::min(x, y) < 0.05 || std::max(x, y) > 0.95) {
+            return false; // they cross outside the four nodes
+        }
+        std::vector<std::uint32_t> old;
+        double before = 0.0;
+        for (const auto& [from, to] : {std::pair(t[a], t[b]), std::pair(t[c], t[d])}) {
+            for (const auto i : star_[from]) {
+                const Tet& s = tets_[i];
+                if (std::find(s.begin(), s.end(), to) != s.end() &&
+                    std::find(old.begin(), old.end(), i) == old.end()) {
+                    old.push_back(i);
+                    before += cost(s);
+                }
+            }
+        }
+        std::map<std::array<std::uint32_t, 3>, int> count;
+        const auto facet = [](const Tet& s, std::size_t k) {
+            std::array<std::uint32_t, 3> f{s[(k + 1) % 4], s[(k + 2) % 4], s[(k + 3) % 4]};
+            std::sort(f.begin(), f.end());
+            return f;
+        };
+        for (const auto i : old) {
+            for (std::size_t k = 0; k < 4; ++k) {
+                ++count[facet(tets_[i], k)];
+            }
+        }
+        const auto fresh_node = static_cast<std::uint32_t>(points_.size());
+        points_.push_back({0.5 * (pa + x * u + pc + y * v), 0.5 * std::sqrt(std::min(uu, vv)),
+                           BoundarySupportKind::kUnknown, 0});
+        std::vector<Tet> fresh;
+        double after = 0.0;
+        for (const auto i : old) {
+            for (std::size_t k = 0; k < 4; ++k) {
+                if (count.at(facet(tets_[i], k)) == 1) {
+                    Tet s = tets_[i];
+                    s[k] = fresh_node;
+                    after += cost(s);
+                    fresh.push_back(s);
+                }
+            }
+        }
+        if (after >= 0.99 * before) {
+            points_.pop_back();
+            return false;
+        }
+        star_.emplace_back();
+        stuck_.push_back(-1.0);
+        replace(old, fresh);
+        return true;
+    }
     // Two tetrahedra meet at this facet.
     [[nodiscard]] bool shared(std::uint32_t a, std::uint32_t b, std::uint32_t c) const {
         std::size_t n = 0;
@@ -2535,8 +2723,8 @@ class Filler {
         }
         return true;
     }
-    // Takes off a flat tetrahedron that shows two facets. The two facets under it draw the
-    // same quadrangle with the other diagonal; they must lie on the face as well.
+    // Takes off a flat tetrahedron that shows two facets, or all four. The two facets under it
+    // draw the same quadrangle with the other diagonal; they must lie on the face as well.
     bool shave(std::uint32_t i) {
         const Tet t = tets_[i];
         if (quality(t) > 0.5 * kPoor ||
@@ -2548,6 +2736,10 @@ class Filler {
         for (std::size_t k = 0; k < 4; ++k) {
             (shared(t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]) ? rest[m++] : bare[n++]) =
                 t[k];
+        }
+        if (n == 4 && quality(t) < kNearlyFlat) {
+            replace({i}, {}); // a loose cell with nothing in it
+            return true;
         }
         if (n != 2 || held_sides_.contains(pair_key(rest[0], rest[1])) ||
             face_under({bare[0], bare[1], rest[0]}) == kNone ||
@@ -2699,7 +2891,153 @@ class Filler {
         if (!out.refused.empty()) {
             return;
         }
+        separate(out);
+        part_at_lines(out);
+        for (const auto& [p, reach] : left_open_) {
+            if (std::none_of(out.left_open.begin(), out.left_open.end(), [&](const auto& q) {
+                    return (q - p).norm() < std::max(h_, 2.0 * reach);
+                })) {
+                out.left_open.push_back(p);
+            }
+        }
         out.ok = true;
+    }
+    // Where the part touches itself along a line or in a point, every side gets nodes of its
+    // own. A line has no width to carry a load, and the skin is closed that way, as the part's
+    // is. Two cells stay joined at a node when a way leads from one to the other through
+    // facets at that node.
+    static void separate(ConformingFillOutput& out) {
+        std::vector<std::uint32_t> to(4 * out.tets.size());
+        std::iota(to.begin(), to.end(), 0U);
+        const auto root = [&](std::uint32_t i) {
+            while (to[i] != i) {
+                to[i] = to[to[i]];
+                i = to[i];
+            }
+            return i;
+        };
+        std::vector<std::pair<std::array<std::uint32_t, 3>, std::array<std::uint32_t, 3>>> all;
+        all.reserve(to.size()); // the nodes of a facet, and its corners in the cell
+        for (std::uint32_t i = 0; i < out.tets.size(); ++i) {
+            for (std::uint32_t k = 0; k < 4; ++k) {
+                std::array<std::uint32_t, 3> at{4 * i + (k + 1) % 4, 4 * i + (k + 2) % 4,
+                                                4 * i + (k + 3) % 4};
+                std::sort(at.begin(), at.end(), [&](std::uint32_t x, std::uint32_t y) {
+                    return out.tets[i][x % 4] < out.tets[i][y % 4];
+                });
+                all.push_back(
+                    {{out.tets[i][at[0] % 4], out.tets[i][at[1] % 4], out.tets[i][at[2] % 4]},
+                     at});
+            }
+        }
+        std::sort(all.begin(), all.end());
+        for (std::size_t i = 1; i < all.size(); ++i) {
+            if (all[i].first == all[i - 1].first) {
+                for (std::size_t k = 0; k < 3; ++k) {
+                    to[root(all[i].second[k])] = root(all[i - 1].second[k]);
+                }
+            }
+        }
+        std::vector<std::uint32_t> first(out.nodes.size(),
+                                         kNone); // the side that keeps a node
+        std::map<std::uint32_t, std::uint32_t> fresh;
+        for (std::uint32_t c = 0; c < to.size(); ++c) {
+            std::uint32_t& n = out.tets[c / 4][c % 4];
+            const std::uint32_t side = root(c);
+            if (first[n] == kNone || first[n] == side) {
+                first[n] = side;
+                continue;
+            }
+            const auto [at, added] =
+                fresh.emplace(side, static_cast<std::uint32_t>(out.nodes.size()));
+            if (added) {
+                const Vec p = out.nodes[n];
+                const BoundarySupport owner = out.owners[n];
+                out.nodes.push_back(p);
+                out.owners.push_back(owner);
+            }
+            n = at->second;
+        }
+    }
+    // An element side that still has more than two outside facets: the skin touches itself
+    // there, and the cells on either side of the touch are joined again at its ends. Each of
+    // those groups gets a node of its own in the middle of the side, so the skin is closed.
+    static void part_at_lines(ConformingFillOutput& out) {
+        std::map<std::array<std::uint32_t, 3>, int> facets;
+        const auto facet = [](const Tet& t, std::size_t k) {
+            std::array<std::uint32_t, 3> f{t[(k + 1) % 4], t[(k + 2) % 4], t[(k + 3) % 4]};
+            std::sort(f.begin(), f.end());
+            return f;
+        };
+        for (const Tet& t : out.tets) {
+            for (std::size_t k = 0; k < 4; ++k) {
+                ++facets[facet(t, k)];
+            }
+        }
+        std::map<std::pair<std::uint32_t, std::uint32_t>, int> sides;
+        for (const auto& [f, count] : facets) {
+            if (count == 1) {
+                ++sides[{f[0], f[1]}];
+                ++sides[{f[1], f[2]}];
+                ++sides[{f[0], f[2]}];
+            }
+        }
+        for (const auto& [side, count] : sides) {
+            if (count <= 2) {
+                continue;
+            }
+            const auto [u, v] = side;
+            const auto has = [](const Tet& t, std::uint32_t n) {
+                return std::find(t.begin(), t.end(), n) != t.end();
+            };
+            std::vector<std::size_t> around;
+            for (std::size_t i = 0; i < out.tets.size(); ++i) {
+                if (has(out.tets[i], u) && has(out.tets[i], v)) {
+                    around.push_back(i);
+                }
+            }
+            // Two cells at the side belong together when they share a facet there: a third
+            // node beside its two ends.
+            std::map<std::uint32_t, std::vector<std::size_t>> by_third;
+            for (const auto i : around) {
+                for (const auto n : out.tets[i]) {
+                    if (n != u && n != v) {
+                        by_third[n].push_back(i);
+                    }
+                }
+            }
+            std::map<std::size_t, std::uint32_t> middle;
+            for (const auto start : around) {
+                if (middle.contains(start)) {
+                    continue;
+                }
+                const auto node = static_cast<std::uint32_t>(out.nodes.size());
+                const Vec at = 0.5 * (out.nodes[u] + out.nodes[v]);
+                out.nodes.push_back(at);
+                out.owners.push_back({});
+                middle.emplace(start, node);
+                for (std::vector<std::size_t> todo{start}; !todo.empty();) {
+                    const Tet t = out.tets[todo.back()];
+                    todo.pop_back();
+                    for (const auto n : t) {
+                        if (n == u || n == v) {
+                            continue;
+                        }
+                        for (const auto i : by_third.at(n)) {
+                            if (middle.emplace(i, node).second) {
+                                todo.push_back(i);
+                            }
+                        }
+                    }
+                }
+            }
+            for (const auto i : around) {
+                Tet half = out.tets[i];
+                *std::find(half.begin(), half.end(), u) = middle.at(i);
+                *std::find(out.tets[i].begin(), out.tets[i].end(), v) = middle.at(i);
+                out.tets.push_back(half);
+            }
+        }
     }
 
     const geom::CadModel& cad_;
@@ -2717,6 +3055,9 @@ class Filler {
     BoxTree seg_tree_; // the segments of the current layout
     InsideTest inside_;
     SizeField size_;
+    std::optional<SizeField> started_;              // the sizes before the first layout
+    bool enough_ = false;                           // no place gets smaller elements any more
+    std::vector<std::pair<Vec, double>> left_open_; // places that stay open, and how large
     double h_;
     std::size_t max_tets_;
     Eigen::AlignedBox3d box_;
@@ -2725,6 +3066,7 @@ class Filler {
     std::vector<Point> points_;
     std::vector<Segment> segments_;
     std::unordered_set<std::uint64_t> held_sides_;
+    std::unordered_set<std::uint64_t> touching_; // segments where the part touches itself
     std::size_t n_surface_ = 0;
     std::vector<Tet> all_;
     std::vector<Tet> tets_;

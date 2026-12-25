@@ -277,4 +277,29 @@ ZzRecovery recover_zz(const NodalMesh& mesh, const Material& material,
     return out;
 }
 
+std::vector<Stress> reported_nodal_stress(const NodalMesh& mesh, const Material& material,
+                                          const Eigen::VectorXd& u, const ZzRecovery& zz) {
+    std::vector<char> fitted(mesh.nodes.size(), 0);
+    bool any_quadratic = false;
+    for (const auto& el : mesh.elements) {
+        if (el.type == ElementType::kTet10 || el.type == ElementType::kHex20) {
+            any_quadratic = true;
+            continue;
+        }
+        for (const auto n : el.nodes) {
+            fitted[n] = 1;
+        }
+    }
+    if (!any_quadratic) {
+        return zz.nodal_stress;
+    }
+    auto stress = recover_nodal_stress(mesh, material, u);
+    for (std::size_t i = 0; i < stress.size(); ++i) {
+        if (fitted[i] != 0 || !stress[i].allFinite()) {
+            stress[i] = zz.nodal_stress[i];
+        }
+    }
+    return stress;
+}
+
 } // namespace polymesh::fea

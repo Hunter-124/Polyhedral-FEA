@@ -760,16 +760,17 @@ int cmd_solve(std::span<char*> args) {
         }
     }
 
-    std::vector<double> vm(zz.nodal_stress.size());
+    const auto stress = polymesh::fea::reported_nodal_stress(vol.mesh, mat, u, zz);
+    std::vector<double> vm(stress.size());
     double max_vm = 0.0, max_u = 0.0;
     double max_principal = -std::numeric_limits<double>::infinity();
     double diag_energy = 0.0, zz_energy = 0.0;
     Eigen::Vector3d max_principal_dir = Eigen::Vector3d::Zero();
     for (std::size_t i = 0; i < vm.size(); ++i) {
-        vm[i] = polymesh::fea::von_mises(zz.nodal_stress[i]);
+        vm[i] = polymesh::fea::von_mises(stress[i]);
         max_vm = std::max(max_vm, vm[i]);
         max_u = std::max(max_u, u.segment<3>(3 * static_cast<Eigen::Index>(i)).norm());
-        const auto& s = zz.nodal_stress[i];
+        const auto& s = stress[i];
         diag_energy += s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
         zz_energy += s[2] * s[2];
         Eigen::Matrix3d sigma;

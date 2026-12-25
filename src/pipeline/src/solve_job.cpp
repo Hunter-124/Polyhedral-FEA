@@ -352,7 +352,8 @@ void SolveJob::start_mesh(const Model& model, const SimSetup& setup) {
 }
 
 namespace {
-void fill_result_fields(SolveResult& r, const fea::ZzRecovery& zz, const Eigen::VectorXd& u,
+void fill_result_fields(SolveResult& r, const fea::Material& material,
+                        const fea::ZzRecovery& zz, const Eigen::VectorXd& u,
                         const Eigen::VectorXd& reactions, bool reactions_complete) {
     r.displacement = u;
     r.reactions = reactions;
@@ -376,7 +377,7 @@ void fill_result_fields(SolveResult& r, const fea::ZzRecovery& zz, const Eigen::
         }
         r.max_nodal_eta = std::max(r.max_nodal_eta, r.nodal_eta[i]);
     }
-    const auto& stress = zz.nodal_stress;
+    const auto stress = fea::reported_nodal_stress(r.volume_mesh, material, u, zz);
     r.von_mises.resize(stress.size());
     r.u_magnitude.resize(stress.size());
     r.max_von_mises = 0.0;
@@ -1499,8 +1500,8 @@ void SolveJob::start(const Model& model, const SimSetup& setup) {
                         stage.result.volume_mesh = vol.mesh;
                         stage.result.boundary_quads = vol.boundary_quads;
                         stage.result.boundary_region_nodes = region_nodes;
-                        fill_result_fields(stage.result, zz_try, u_try, pass_reactions,
-                                           pass_reactions_complete);
+                        fill_result_fields(stage.result, material, zz_try, u_try,
+                                           pass_reactions, pass_reactions_complete);
                         stage.result.fill_geometry_volume = vol.fill_geometry_volume;
                         stage.result.solved_geometry_volume = vol.solved_geometry_volume;
                         // Only the notes that exist at this instant: the two
@@ -1532,7 +1533,7 @@ void SolveJob::start(const Model& model, const SimSetup& setup) {
                     r.volume_mesh = std::move(vol.mesh);
                     r.boundary_quads = std::move(vol.boundary_quads);
                     r.boundary_region_nodes = region_nodes;
-                    fill_result_fields(r, zz_try, u_try, pass_reactions,
+                    fill_result_fields(r, material, zz_try, u_try, pass_reactions,
                                        pass_reactions_complete);
                     r.solver_note = std::move(pass_solver_note);
                     r.fill_geometry_volume = vol.fill_geometry_volume;
@@ -1575,7 +1576,7 @@ void SolveJob::start(const Model& model, const SimSetup& setup) {
                         r.volume_mesh = std::move(vol.mesh);
                         r.boundary_quads = std::move(vol.boundary_quads);
                         r.boundary_region_nodes = region_nodes;
-                        fill_result_fields(r, zz_try, u_try, pass_reactions,
+                        fill_result_fields(r, material, zz_try, u_try, pass_reactions,
                                            pass_reactions_complete);
                         r.solver_note = std::move(pass_solver_note);
                         r.fill_geometry_volume = vol.fill_geometry_volume;
@@ -1606,7 +1607,7 @@ void SolveJob::start(const Model& model, const SimSetup& setup) {
                         r.volume_mesh = std::move(vol.mesh);
                         r.boundary_quads = std::move(vol.boundary_quads);
                         r.boundary_region_nodes = region_nodes;
-                        fill_result_fields(r, zz_try, u_try, pass_reactions,
+                        fill_result_fields(r, material, zz_try, u_try, pass_reactions,
                                            pass_reactions_complete);
                         r.solver_note = std::move(pass_solver_note);
                         r.fill_geometry_volume = vol.fill_geometry_volume;
@@ -1649,7 +1650,8 @@ void SolveJob::start(const Model& model, const SimSetup& setup) {
                 r.volume_mesh = std::move(vol.mesh);
                 r.boundary_quads = std::move(vol.boundary_quads);
                 r.boundary_region_nodes = region_nodes;
-                fill_result_fields(r, zz_try, u_try, pass_reactions, pass_reactions_complete);
+                fill_result_fields(r, material, zz_try, u_try, pass_reactions,
+                                   pass_reactions_complete);
                 r.solver_note = std::move(pass_solver_note);
                 r.fill_geometry_volume = vol.fill_geometry_volume;
                 r.solved_geometry_volume = vol.solved_geometry_volume;

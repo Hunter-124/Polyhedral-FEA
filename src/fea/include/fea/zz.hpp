@@ -22,7 +22,9 @@
 namespace polymesh::fea {
 
 struct ZzRecovery {
-    /// Recovered (smoothed) nodal stress, Pa.
+    /// Recovered (smoothed) nodal stress, Pa: the reference for the error
+    /// indicators. Show and quote `reported_nodal_stress` instead; on quadratic
+    /// cells this one reads low at surfaces, because it samples each cell once.
     std::vector<Stress> nodal_stress;
     /// Per-element relative energy-norm error indicator
     /// η_e = sqrt(∫_e (σ*−σ_h)ᵀ D⁻¹ (σ*−σ_h) dV / Σ_f ∫_f σ_hᵀ D⁻¹ σ_h dV).
@@ -40,5 +42,13 @@ struct ZzRecovery {
 /// for element indicators.
 ZzRecovery recover_zz(const NodalMesh& mesh, const Material& material,
                       const Eigen::VectorXd& u);
+
+/// Nodal stress to show, export and quote, Pa.
+/// Where only quadratic cells meet it is their own stress at the node, averaged
+/// (`recover_nodal_stress`), so the variation inside a cell reaches the surface.
+/// A linear cell has next to none, and there the patch fit in `zz` is the better
+/// estimate, so every node that touches one keeps it.
+std::vector<Stress> reported_nodal_stress(const NodalMesh& mesh, const Material& material,
+                                          const Eigen::VectorXd& u, const ZzRecovery& zz);
 
 } // namespace polymesh::fea

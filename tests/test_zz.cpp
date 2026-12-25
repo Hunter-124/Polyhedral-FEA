@@ -183,3 +183,48 @@ TEST_CASE("ZZ sparse Tet10 midside patch does not extrapolate an unsmoothed fit"
     REQUIRE(sampled_max > 0.0);
     REQUIRE(std::abs(recovered - 0.25 * sampled_max) <= 1e-12 * sampled_max);
 }
+
+// Pure bending, σ_xx = E κ z. Its displacements are quadratic, so Tet10 and Hex20
+// hold them exactly and the stress is known at every node, the surface included.
+// The patch fit alone reads well below it there on Tet10.
+TEST_CASE("Reported stress is exact at the surface of quadratic cells in bending") {
+    const polymesh::fea::Material mat{.youngs_modulus = 1e9, .poissons_ratio = 0.3};
+    constexpr double curvature = 0.01;
+    const Eigen::Vector3d size{1.0, 0.2, 0.2};
+    for (const auto& linear : {polymesh::test_support::box_tet_mesh(5, 1, 1, size),
+                               polymesh::test_support::box_hex_mesh(5, 1, 1, size)}) {
+        const auto mesh = polymesh::fea::promote_to_quadratic(linear);
+        Eigen::VectorXd u(3 * static_cast<Eigen::Index>(mesh.nodes.size()));
+        for (std::size_t i = 0; i < mesh.nodes.size(); ++i) {
+            const double x = mesh.nodes[i][0];
+            const double y = mesh.nodes[i][1] - 0.1;
+            const double z = mesh.nodes[i][2] - 0.1;
+            const double nu = mat.poissons_ratio;
+            u.segment<3>(3 * static_cast<Eigen::Index>(i)) =
+                curvature *
+                Eigen::Vector3d{x * z, -nu * y * z, -0.5 * (x * x + nu * (z * z - y * y))};
+        }
+        const auto zz = polymesh::fea::recover_zz(mesh, mat, u);
+        const auto stress = polymesh::fea::reported_nodal_stress(mesh, mat, u, zz);
+        REQUIRE(stress.size() == mesh.nodes.size());
+        const double peak = mat.youngs_modulus * curvature * 0.1;
+        double worst = 0.0;
+        for (std::size_t i = 0; i < stress.size(); ++i) {
+            polymesh::fea::Stress exact = polymesh::fea::Stress::Zero();
+            exact[0] = mat.youngs_modulus * curvature * (mesh.nodes[i][2] - 0.1);
+            worst = std::max(worst, (stress[i] - exact).norm());
+        }
+        REQUIRE(worst <= 1e-9 * peak);
+    }
+}
+
+TEST_CASE("Reported stress keeps the patch fit at nodes of linear cells") {
+    const polymesh::fea::Material mat{.youngs_modulus = 1e9, .poissons_ratio = 0.3};
+    const auto c = hex_cantilever({0.0, 0.0, 0.0});
+    const auto zz = polymesh::fea::recover_zz(c.mesh, mat, c.u);
+    const auto stress = polymesh::fea::reported_nodal_stress(c.mesh, mat, c.u, zz);
+    REQUIRE(stress.size() == zz.nodal_stress.size());
+    for (std::size_t i = 0; i < stress.size(); ++i) {
+        REQUIRE(stress[i] == zz.nodal_stress[i]);
+    }
+}

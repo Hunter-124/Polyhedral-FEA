@@ -318,8 +318,9 @@ int cmd_diag(std::span<char*> args) {
             solve_ms = ms(clock::now() - t0);
             global_eta = zz.global_eta;
             dof = 3 * vol.mesh.nodes.size();
-            for (std::size_t i = 0; i < zz.nodal_stress.size(); ++i) {
-                max_vm = std::max(max_vm, polymesh::fea::von_mises(zz.nodal_stress[i]));
+            const auto stress = polymesh::fea::reported_nodal_stress(vol.mesh, mat, uu, zz);
+            for (std::size_t i = 0; i < stress.size(); ++i) {
+                max_vm = std::max(max_vm, polymesh::fea::von_mises(stress[i]));
                 max_u =
                     std::max(max_u, uu.segment<3>(3 * static_cast<Eigen::Index>(i)).norm());
             }

@@ -106,7 +106,8 @@ imported model's units (area uses squared units).
 
 CAD input: mesh, select boundary conditions, solve linear elastostatics, write the
 displacement/stress VTU. Gmsh input: solve the imported volume mesh directly. `-o` is
-required.
+required. `von_Mises` is the stress at each node: evaluated there in quadratic cells and
+averaged over them, and taken from the ZZ patch fit at nodes of linear cells.
 
 Default boundary conditions clamp a slab at min-x and load a slab at max-x (see
 [Default BC selection](#default-bc-selection)); `--fix-box` / `--load-box` override that

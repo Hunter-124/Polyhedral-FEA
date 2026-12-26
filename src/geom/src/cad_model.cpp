@@ -25,15 +25,21 @@
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
 #include <IFSelect_ReturnStatus.hxx>
+#include <NCollection_DataMap.hxx>
 #include <Poly_Triangulation.hxx>
 #include <STEPControl_Reader.hxx>
+#include <ShapeFix_Face.hxx>
 #include <TopAbs.hxx>
 #include <TopAbs_Orientation.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
+#include <TopTools_MapOfShape.hxx>
+#include <TopTools_ShapeMapHasher.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Iterator.hxx>
 #include <TopoDS_Shape.hxx>
 #include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
@@ -158,36 +164,113 @@ bool same_line(const TopoDS_Edge& a, const TopoDS_Edge& b) {
     return along(false) || along(true);
 }
 
-// Where a boss touches the edge of its plate, a union can store the rim of the boss twice on
-// the plate. Two rims of one hole cancel out: the plate then runs on across the boss, and a
-// bore in the boss seems to have a wall in it. One of them is enough.
+bool same_rim(const std::vector<TopoDS_Edge>& a, const std::vector<TopoDS_Edge>& b) {
+    return a.size() == b.size() && std::all_of(a.begin(), a.end(), [&](const TopoDS_Edge& e) {
+               return std::any_of(b.begin(), b.end(),
+                                  [&](const TopoDS_Edge& o) { return same_line(e, o); });
+           });
+}
+
+// Where a boss touches the edge of its plate, OpenCASCADE's STEP reader can walk the rim of
+// the boss twice, the second time on new edges, although the file holds it once. The two rims
+// of one hole cancel out: the plate then runs on across the boss, and a bore in the boss seems
+// to have a wall in it. A face that lists one rim twice does the same. One of them is enough.
 TopoDS_Shape without_repeated_rims(const TopoDS_Shape& shape) {
+    if (shape.IsNull()) {
+        return shape;
+    }
+    const TopoDS_Shape body = shape.Located(TopLoc_Location());
     const Handle(BRepTools_ReShape) edit = new BRepTools_ReShape;
+    TopTools_MapOfShape repeated; // edges
     bool found = false;
-    for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+    for (TopExp_Explorer faces(body, TopAbs_FACE); faces.More(); faces.Next()) {
+        const TopoDS_Face face = TopoDS::Face(faces.Current());
+        if (face.NbChildren() < 3) {
+            continue; // an outline and one hole at most
+        }
+        const TopoDS_Wire outline = BRepTools::OuterWire(face);
         std::vector<std::vector<TopoDS_Edge>> rims;
-        const TopoDS_Wire outline = BRepTools::OuterWire(TopoDS::Face(faces.Current()));
-        for (TopExp_Explorer exp(faces.Current(), TopAbs_WIRE); exp.More(); exp.Next()) {
-            if (exp.Current().IsSame(outline)) {
+        std::vector<std::size_t> extra; // which wires of the face, in order
+        std::size_t wire = 0;
+        // The rims at each vertex: only those can repeat a rim that has the vertex too.
+        NCollection_DataMap<TopoDS_Shape, std::vector<std::size_t>, TopTools_ShapeMapHasher>
+            at;
+        for (TopExp_Explorer ex(face, TopAbs_WIRE); ex.More(); ex.Next(), ++wire) {
+            const TopExp_Explorer vertex(ex.Current(), TopAbs_VERTEX);
+            if (ex.Current().IsSame(outline) || !vertex.More()) {
                 continue;
             }
-            auto rim = edges_of(exp.Current());
-            const bool repeated = std::ranges::any_of(rims, [&](const auto& other) {
-                return other.size() == rim.size() &&
-                       std::ranges::all_of(rim, [&](const TopoDS_Edge& e) {
-                           return std::ranges::any_of(
-                               other, [&](const TopoDS_Edge& o) { return same_line(e, o); });
-                       });
-            });
-            if (repeated) {
-                edit->Remove(exp.Current());
-                found = true;
-            } else if (!rim.empty()) {
-                rims.push_back(std::move(rim));
+            std::vector<TopoDS_Edge> rim = edges_of(ex.Current());
+            const std::vector<std::size_t>* others = at.Seek(vertex.Current());
+            const std::vector<TopoDS_Edge>* kept = nullptr; // the rim that this one repeats
+            if (others) {
+                for (const std::size_t i : *others) {
+                    if (same_rim(rim, rims[i])) {
+                        kept = &rims[i];
+                    }
+                }
+            }
+            if (kept) {
+                extra.push_back(wire);
+                for (const TopoDS_Edge& edge : rim) {
+                    const bool shared =
+                        std::any_of(kept->begin(), kept->end(),
+                                    [&](const TopoDS_Edge& o) { return edge.IsSame(o); });
+                    if (!shared && repeated.Add(edge)) {
+                        edit->Remove(edge);
+                    }
+                }
+                continue;
+            }
+            for (TopExp_Explorer v(ex.Current(), TopAbs_VERTEX); v.More(); v.Next()) {
+                if (!at.IsBound(v.Current())) {
+                    at.Bind(v.Current(), {});
+                }
+                at.ChangeFind(v.Current()).push_back(rims.size());
+            }
+            rims.push_back(std::move(rim));
+        }
+        if (extra.empty()) {
+            continue;
+        }
+        // Built anew, because removing a wire would take both when the face lists one wire
+        // twice.
+        found = true;
+        TopoDS_Shape once = face.EmptyCopied();
+        wire = 0;
+        for (TopoDS_Iterator child(face); child.More(); child.Next()) {
+            const bool is_wire = child.Value().ShapeType() == TopAbs_WIRE;
+            if (!is_wire || std::find(extra.begin(), extra.end(), wire) == extra.end()) {
+                BRep_Builder().Add(once, child.Value());
+            }
+            if (is_wire) {
+                ++wire;
             }
         }
+        edit->Replace(face, once);
     }
-    return found ? edit->Apply(shape) : shape;
+    if (!found) {
+        return shape;
+    }
+
+    // On the wall of the boss, the curves of the two walks lie a turn apart in the surface's
+    // parameters.
+    const TopoDS_Shape once = edit->Apply(body);
+    const Handle(BRepTools_ReShape) align = new BRepTools_ReShape;
+    for (TopExp_Explorer faces(body, TopAbs_FACE); faces.More(); faces.Next()) {
+        TopExp_Explorer edge(faces.Current(), TopAbs_EDGE);
+        while (edge.More() && !repeated.Contains(edge.Current())) {
+            edge.Next();
+        }
+        if (!edge.More()) {
+            continue;
+        }
+        const TopoDS_Face face = TopoDS::Face(edit->Value(faces.Current()));
+        ShapeFix_Face fix(face);
+        fix.Perform();
+        align->Replace(face, fix.Face());
+    }
+    return align->Apply(once).Located(shape.Location());
 }
 
 } // namespace

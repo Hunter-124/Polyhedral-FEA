@@ -56,8 +56,13 @@ constexpr double kNearlyFlat = 0.03; // and below which it encloses next to noth
 // Where two faces touch, the gap or the wall between them narrows to nothing and no size draws
 // it. Below this share of the size a place started with, it is left as it came out.
 constexpr double kLeaveOpen = 0.02;
+// Nor is anything drawn with sides below this share of the requested size. A fillet that runs
+// out to nothing has a radius of a micron at its tip, and the skin there is no further from
+// the part than that radius.
+constexpr double kLeastSide = 0.012;
 constexpr double kOpenArea = 0.25; // share of a face, and of the part, such places may cost
 constexpr double kOpenVolume = 0.01;
+constexpr double kOpened = 1e-3;   // and what moving nodes may add, in squares of the size
 constexpr int kMaxRounds = 24;     // layouts of the whole surface
 constexpr int kMaxEdgeRounds = 72; // layouts of the edges alone, which cost next to nothing
 constexpr int kMaxGrowing = 5;  // rounds in a row that each refine more places than the last
@@ -431,6 +436,8 @@ class Filler {
                 return out;
             }
             fill_progress_phase("conforming_layout", whole_rounds + 1, kMaxRounds);
+            // The last layouts have to do with the sizes there are.
+            enough_ = enough_ || whole_rounds + 2 >= kMaxRounds;
             const std::size_t before = size_.count();
             left_open_.clear();
             lay_edges(open);
@@ -714,6 +721,13 @@ class Filler {
             return 0.0; // as wide as it is long: a wall of its own, such as the side of a
                         // letter
         }
+        // A step that goes on in the direction of one side only moves the sharp edge at its
+        // other side a little.
+        const auto goes_on = [&](std::uint32_t g, const Vec& p) {
+            const auto step = geom::project_point_on_face(cad_, f, p);
+            const auto side = geom::project_point_on_face(cad_, g, p);
+            return step && side && step->normal.dot(side->normal) > kSeam;
+        };
         for (const auto& [e, from, to] : looks) {
             if (topo_.edges[e].length < kLedgeSlender * width ||
                 topo_.edges[to.edge].length < kLedgeSlender * width) {
@@ -726,7 +740,9 @@ class Filler {
             }
             const auto a = geom::project_point_on_face(cad_, here, from);
             const auto b = geom::project_point_on_face(cad_, there, to.point);
-            if (!a || !b || a->normal.dot(b->normal) < 0.7) {
+            if (!a || !b ||
+                (a->normal.dot(b->normal) < 0.7 && !goes_on(here, from) &&
+                 !goes_on(there, to.point))) {
                 return 0.0;
             }
         }
@@ -1008,7 +1024,8 @@ class Filler {
             for (std::size_t i = 0; i < edge.samples.size(); ++i) {
                 double s = most;
                 if (i < edge.kappa_samples.size() && edge.kappa_samples[i] > 0.0) {
-                    s = std::min(s, kMaxTurn / edge.kappa_samples[i]);
+                    s = std::min(s,
+                                 std::max(kMaxTurn / edge.kappa_samples[i], kLeastSide * h_));
                 }
                 if (s < h_) {
                     size_.add(edge.samples[i], s);
@@ -1020,7 +1037,7 @@ class Filler {
                  ++i) {
                 const double k = face.kappa_samples[i];
                 if (k > 0.0 && kMaxTurn / k < h_) {
-                    size_.add(face.samples[i], kMaxTurn / k);
+                    size_.add(face.samples[i], std::max(kMaxTurn / k, kLeastSide * h_));
                 }
             }
         }
@@ -1200,8 +1217,9 @@ class Filler {
     // go on without an end: the place is then left open.
     bool lower(const Vec& p, double length) {
         const double size = kShrink * std::min(length, size_(p));
-        if (enough_ || size < kLeaveOpen * (*started_)(p)) {
+        if (enough_ || size < std::max(kLeaveOpen * (*started_)(p), kLeastSide * h_)) {
             left_open_.push_back({p, length});
+            open_area_ += length * length;
             return false;
         }
         size_.add(p, size);
@@ -2150,6 +2168,7 @@ class Filler {
     // Lowers the size wherever an edge is missing or a boundary facet leaves its face.
     void check(std::string& open) {
         spared_ = skew_;
+        open_area_ = 0.0;
         std::unordered_map<std::uint64_t, int> sides;
         collect_facets();
         for (const auto& f : facets_) {
@@ -2214,6 +2233,9 @@ class Filler {
     // ---- quality: move free nodes, then hill-climb the worst tetrahedra --------
     void improve() {
         const auto keep_points = [&] { return std::pair(points_, tets_); };
+        // A place that is left open asks for no smaller size, so what a step broke shows in
+        // the area of those places.
+        const double most_open = open_area_ + kOpened * h_ * h_;
         for (int pass = 0; pass < 4; ++pass) {
             const auto saved = keep_points();
             const std::size_t places = size_.count();
@@ -2222,7 +2244,8 @@ class Filler {
             tetrahedralize();
             std::string open;
             check(open);
-            if (size_.count() != places || (pass > 1 && worst() < before)) {
+            if (size_.count() != places || open_area_ > most_open ||
+                (pass > 1 && worst() < before)) {
                 points_ = saved.first;
                 tets_ = saved.second;
                 break;
@@ -2238,7 +2261,7 @@ class Filler {
         // The climb moves nodes along curved faces: look at every facet once more.
         std::string open;
         check(open);
-        if (size_.count() != places) {
+        if (size_.count() != places || open_area_ > most_open) {
             points_ = saved.first;
             tets_ = saved.second;
             collect_facets();
@@ -3166,6 +3189,7 @@ class Filler {
     InsideTest inside_;
     SizeField size_;
     std::optional<SizeField> started_;              // the sizes before the first layout
+    double open_area_ = 0.0;                        // of the places the last `check` left open
     bool enough_ = false;                           // no place gets smaller elements any more
     std::vector<std::pair<Vec, double>> left_open_; // places that stay open, and how large
     double h_;

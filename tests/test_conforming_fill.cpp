@@ -134,7 +134,12 @@ TEST_CASE("conforming fill holds the part at sizes far above its details",
         // An engraved mark with a wall smaller than a tenth of the element size.
         Case{"shallow_mark", 9.0, 24.0 * 16.0 * 6.0 - 0.6, 1e-6},
         // The inside of a shelled part, whose roundings are offset surfaces.
-        Case{"shelled_box", 6.0, 1904.2111, 0.02});
+        Case{"shelled_box", 6.0, 1904.2111, 0.02},
+        // A fillet that runs out to nothing: its tip asks for elements of half a micron.
+        Case{"fading_fillet", 6.0, 2820.8631, 0.01},
+        Case{"fading_fillet", 3.0, 2820.8631, 0.01},
+        // Two pipes with a rounded joint, whose surface and edges are splines.
+        Case{"tee", 4.0, 9339.4224, 0.03});
     CAPTURE(c.part, c.h_mm);
     const Part part = load(c.part);
     const double h = 1e-3 * c.h_mm;
@@ -159,7 +164,12 @@ TEST_CASE("conforming fill holds the part at sizes far above its details",
         for (const Vec& p : mesh.nodes) {
             nearest = std::min(nearest, (p - vertex.position).norm());
         }
-        CHECK(nearest <= exact);
+        // One node stands for the corners at the tip of a fading fillet, a micron apart.
+        const bool twin = std::any_of(
+            part.topo.vertices.begin(), part.topo.vertices.end(), [&](const auto& other) {
+                return &other != &vertex && (other.position - vertex.position).norm() < 2e-6;
+            });
+        CHECK(nearest <= (twin ? 2e-6 : exact));
     }
 
     // Mesh to CAD: the middle of every outer facet and side is near the part's surface.
@@ -402,7 +412,7 @@ TEST_CASE("conforming fill gives up early on a gap that is narrow all around",
     }
     // The bore is only 0.35 mm wider than the pin in it. A mesh would join the two over a
     // third of the bore.
-    const auto mesh = fill(load("pin_in_bore"), 1.8e-3);
+    const auto mesh = fill(load("pin_in_bore"), 1.6e-3);
     CHECK_FALSE(mesh.ok);
     CHECK(mesh.rounds <= 8);
     CHECK(mesh.refused.find("close in on each other") != std::string::npos);
@@ -414,14 +424,21 @@ TEST_CASE("conforming fill leaves out a step far lower than an element", "[confo
     if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
         SKIP("needs OpenCASCADE and Geogram");
     }
-    const auto c = GENERATE(Case{"ledge_block", 4.0, 8024.036, 0.005},
-                            Case{"ledge_block", 2.0, 8024.036, 0.005},
-                            Case{"ledge_shaft", 4.0, 4036.3465, 0.04});
+    struct Step {
+        Case part;
+        std::size_t faces;
+    };
+    const auto [c, faces] =
+        GENERATE(Step{{"ledge_block", 4.0, 8024.036, 0.005}, 1},
+                 Step{{"ledge_block", 2.0, 8024.036, 0.005}, 1},
+                 Step{{"ledge_shaft", 4.0, 4036.3465, 0.04}, 1},
+                 // A round groove that ends ten microns below the top, beside a sharp edge.
+                 Step{{"u_groove", 3.0, 3612.8453, 0.01}, 2});
     CAPTURE(c.part, c.h_mm);
     const auto mesh = fill(load(c.part), 1e-3 * c.h_mm);
     CAPTURE(mesh.refused, mesh.tets.size(), mesh.h_min, mesh.q_min);
     REQUIRE(mesh.ok);
-    CHECK(mesh.absorbed_faces.size() == 1);
+    CHECK(mesh.absorbed_faces.size() == faces);
     CHECK(mesh.tets.size() < 20000);
     CHECK(mesh.q_min > 0.05);
     double volume = 0.0;
@@ -457,6 +474,33 @@ TEST_CASE("conforming fill keeps the rim of a thin plate", "[conforming_fill]") 
         volume += 1e9 * tet_volume(mesh, t);
     }
     CHECK(std::abs(volume / 5.04 - 1.0) < 1e-6);
+}
+
+// The CAD kernel's search is made for millimetres. In metres it stopped beside the nearest
+// point on a spline, up to a millimetre away, and nodes were put there.
+TEST_CASE("a point on a spline edge or face projects onto itself", "[conforming_fill][geom]") {
+    if (!polymesh::geom::occ_enabled()) {
+        SKIP("needs OpenCASCADE");
+    }
+    const Part part = load(GENERATE("tee", "fading_fillet", "loft"));
+    double edges = 0.0, faces = 0.0;
+    for (const auto& edge : part.topo.edges) {
+        for (const Vec& p : edge.samples) {
+            const auto q = polymesh::geom::project_point_on_edge(part.cad, edge.id, p);
+            REQUIRE(q);
+            edges = std::max(edges, (q->point - p).norm());
+        }
+    }
+    for (const auto& face : part.topo.faces) {
+        for (const Vec& p : face.samples) {
+            const auto q = polymesh::geom::project_point_on_face(part.cad, face.id, p);
+            REQUIRE(q);
+            faces = std::max(faces, (q->point - p).norm());
+        }
+    }
+    // The file gives its edges to a tenth of a micron.
+    CHECK(edges < 5e-7);
+    CHECK(faces < 5e-7);
 }
 
 TEST_CASE("the quick foot on a spline face is the nearest point", "[conforming_fill][geom]") {

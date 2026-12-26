@@ -205,6 +205,13 @@ struct EdgeProbe {
     BRepExtrema_ExtPC ext;
     std::vector<End> ends; ///< TopoDS_Iterator order, as isOnBoundary walks them
     bool ends_cached = false;
+    /// Points along a curve that is not a line or a circle. The root finder behind `ext` is
+    /// made for millimetres. On a part in metres it passes over places of a spline, and then
+    /// the nearest end of the edge came back as the nearest point. A search from these points
+    /// does not.
+    std::vector<gp_Pnt> along;
+    double t0 = 0.0, t1 = 0.0;
+    BRepAdaptor_Curve curve;
 
     explicit EdgeProbe(const TopoDS_Edge& e) : edge(e) {
         BRepBndLib::Add(edge, box);
@@ -213,6 +220,7 @@ struct EdgeProbe {
             return;
         }
         ext.Initialize(edge);
+        sample();
         try {
             for (TopoDS_Iterator it(edge); it.More(); it.Next()) {
                 const TopoDS_Vertex& v = TopoDS::Vertex(it.Value());
@@ -225,10 +233,92 @@ struct EdgeProbe {
         }
     }
 
-    /// DistanceSS::Perform(vertex, edge) against reference `dst_ref`.
-    /// Returns false when it records nothing (myModif false).
+    void sample() {
+        if (!BRep_Tool::IsGeometric(edge)) {
+            return;
+        }
+        curve.Initialize(edge);
+        t0 = curve.FirstParameter();
+        t1 = curve.LastParameter();
+        const GeomAbs_CurveType type = curve.GetType();
+        if (type == GeomAbs_Line || type == GeomAbs_Circle || !(t1 > t0) ||
+            Precision::IsInfinite(t0) || Precision::IsInfinite(t1)) {
+            return;
+        }
+        const int steps =
+            type == GeomAbs_BSplineCurve
+                ? std::clamp((curve.NbKnots() - 1) * (curve.Degree() + 1), 32, 512)
+                : 64;
+        for (int i = 0; i <= steps; ++i) {
+            along.push_back(curve.Value(at(i, steps)));
+        }
+    }
+    [[nodiscard]] double at(int i, int steps) const { return t0 + (t1 - t0) * i / steps; }
+
+    /// The nearest point between the ends of the curve, if it is nearer than `within`: from
+    /// every valley of `along` that can hold it, Newton steps kept between its neighbours.
+    std::optional<std::pair<double, gp_Pnt>> nearest(const gp_Pnt& p, double within) const {
+        std::optional<std::pair<double, gp_Pnt>> best;
+        const int steps = static_cast<int>(along.size()) - 1;
+        for (int i = 0; i <= steps; ++i) {
+            const auto n = static_cast<std::size_t>(i);
+            const double here = along[n].Distance(p);
+            const double before = i > 0 ? along[n - 1].Distance(p) : here;
+            const double after = i < steps ? along[n + 1].Distance(p) : here;
+            const double step = std::max(i > 0 ? along[n].Distance(along[n - 1]) : 0.0,
+                                         i < steps ? along[n].Distance(along[n + 1]) : 0.0);
+            if (here > before || here > after || here - step >= within) {
+                continue;
+            }
+            double lo = at(std::max(i - 1, 0), steps), hi = at(std::min(i + 1, steps), steps);
+            double t = at(i, steps);
+            for (int k = 0; k < 60 && hi - lo > 1e-12 * (t1 - t0); ++k) {
+                gp_Pnt c;
+                gp_Vec d1, d2;
+                curve.D2(t, c, d1, d2);
+                const gp_Vec away(p, c);
+                const double slope = away.Dot(d1);
+                (slope > 0.0 ? hi : lo) = t;
+                const double bend = d1.SquareMagnitude() + away.Dot(d2);
+                double next = bend > 0.0 ? t - slope / bend : lo;
+                if (!(next > lo && next < hi)) {
+                    next = 0.5 * (lo + hi);
+                }
+                const bool settled = std::abs(next - t) <= 1e-12 * (t1 - t0);
+                t = next;
+                if (settled) {
+                    break;
+                }
+            }
+            if (t - t0 < 1e-9 * (t1 - t0) || t1 - t < 1e-9 * (t1 - t0)) {
+                continue; // an end of the edge, which is a vertex
+            }
+            const gp_Pnt c = curve.Value(t);
+            if (const double d = c.Distance(p); d < within) {
+                within = d;
+                best = {d, c};
+            }
+        }
+        return best;
+    }
+
+    /// DistanceSS::Perform(vertex, edge) against reference `dst_ref`, and the nearest point
+    /// it passed over. Returns false when it records nothing (myModif false).
     bool solve(const VertexQuery& q, double dst_ref, double& value,
                std::vector<DistSolution>& seq) {
+        const bool found = solve_as_occt(q, dst_ref, value, seq);
+        if (along.empty() || q.box.Distance(box) - dst_ref > kDistEps) {
+            return found;
+        }
+        if (const auto closer = nearest(q.p, (found ? value : dst_ref) - kDistEps)) {
+            value = closer->first;
+            seq = {{closer->first, closer->second, edge}};
+            return true;
+        }
+        return found;
+    }
+    bool solve_as_occt(const VertexQuery& q, double dst_ref, double& value,
+                       std::vector<DistSolution>& seq) {
         seq.clear();
         if (q.box.Distance(box) - dst_ref > kDistEps || degenerated) {
             return false;
@@ -766,6 +856,7 @@ struct BrepFaceIndex {
         double u0 = 0.0, v0 = 0.0, u1 = 0.0, v1 = 0.0;
         double spacing = 0.0; ///< largest distance between neighbours
         std::vector<Eigen::Vector3d> points;
+        std::vector<char> folded; ///< a side of the face shrinks to this point
     };
     mutable std::vector<SplineGrid> spline_grids;
 
@@ -788,10 +879,15 @@ struct BrepFaceIndex {
                             static_cast<std::size_t>(grid.nv));
         for (int j = 0; j < grid.nv; ++j) {
             for (int i = 0; i < grid.nu; ++i) {
-                const gp_Pnt at =
-                    surface.Value(grid.u0 + (grid.u1 - grid.u0) * i / (grid.nu - 1),
-                                  grid.v0 + (grid.v1 - grid.v0) * j / (grid.nv - 1));
+                gp_Pnt at;
+                gp_Vec du, dv;
+                surface.D1(grid.u0 + (grid.u1 - grid.u0) * i / (grid.nu - 1),
+                           grid.v0 + (grid.v1 - grid.v0) * j / (grid.nv - 1), at, du, dv);
                 grid.points.emplace_back(at.X(), at.Y(), at.Z());
+                grid.folded.push_back(du.CrossMagnitude(dv) <= 1e-9 * (du.SquareMagnitude() +
+                                                                       dv.SquareMagnitude())
+                                          ? 1
+                                          : 0);
                 const Eigen::Vector3d& here = grid.points.back();
                 const std::size_t n = grid.points.size() - 1;
                 if (i > 0) {
@@ -821,7 +917,7 @@ struct BrepFaceIndex {
         double closest = std::numeric_limits<double>::infinity();
         for (std::size_t n = 0; n < grid.points.size(); ++n) {
             const double d = (grid.points[n] - q).squaredNorm();
-            if (d < closest) {
+            if (d < closest && grid.folded[n] == 0) {
                 closest = d;
                 start = n;
             }
@@ -842,35 +938,56 @@ struct BrepFaceIndex {
             }
             return std::clamp(x, lo, hi);
         };
-        for (int step = 0; step < 24; ++step) {
+        const auto over_seam = [](double x, double from, double lo, double hi, bool round) {
+            return round && std::abs(x - from) > 0.5 * (hi - lo);
+        };
+        double last = std::numeric_limits<double>::infinity(), last_u = u, last_v = v;
+        double gu = 0.0, gv = 0.0, lu = 0.0, lv = 0.0, luv = 0.0, a = 0.0, b = 0.0, c = 0.0;
+        double damp = 0.0; // shortens the step and turns it downhill
+        for (int step = 0; step < 40; ++step) {
             gp_Pnt at;
             gp_Vec du, dv, duu, dvv, duv;
             surface.D2(u, v, at, du, dv, duu, dvv, duv);
             const gp_Vec away(p, at);
-            const double gu = away.Dot(du), gv = away.Dot(dv);
-            const double lu = du.SquareMagnitude(), lv = dv.SquareMagnitude();
-            if (!(lu > 0.0) || !(lv > 0.0)) {
-                return false; // a point where the surface folds up
-            }
-            double a = lu + away.Dot(duu), b = du.Dot(dv) + away.Dot(duv),
-                   c = lv + away.Dot(dvv);
-            if (!(a > 0.0) || !(a * c - b * b > 1e-12 * lu * lv)) {
-                a = lu, b = du.Dot(dv), c = lv; // not a valley here: go straight downhill
-                if (!(a * c - b * b > 1e-12 * lu * lv)) {
+            const double off = away.SquareMagnitude();
+            const double wide = du.SquareMagnitude(), high = dv.SquareMagnitude();
+            const bool folded = !(du.CrossSquareMagnitude(dv) > 1e-12 * wide * high);
+            if ((folded && step > 0) || (off > last * (1.0 + 1e-9) + 1e-24 &&
+                                         !over_seam(u, last_u, grid.u0, grid.u1, round_u) &&
+                                         !over_seam(v, last_v, grid.v0, grid.v1, round_v))) {
+                // The step led further away, as it can where the radius of a fillet changes
+                // many times over between two grid points, or to a point where the surface
+                // folds up. A shorter one from the same place.
+                u = last_u;
+                v = last_v;
+                damp = std::max(4.0 * damp, 1.0);
+            } else {
+                last = off;
+                last_u = u;
+                last_v = v;
+                damp = damp > 1.0 ? 0.25 * damp : 0.0;
+                if (folded) {
                     return false;
                 }
+                gu = away.Dot(du), gv = away.Dot(dv);
+                lu = wide, lv = high, luv = du.Dot(dv);
+                a = lu + away.Dot(duu), b = luv + away.Dot(duv), c = lv + away.Dot(dvv);
+                if (!(a > 0.0) || !(a * c - b * b > 1e-12 * lu * lv)) {
+                    a = lu, b = luv, c = lv; // not a valley here: go straight downhill
+                }
             }
-            double to_u = u - (c * gu - b * gv) / (a * c - b * b);
-            double to_v = v - (a * gv - b * gu) / (a * c - b * b);
+            const double au = a + damp * lu, bw = b + damp * luv, cv = c + damp * lv;
+            double to_u = u - (cv * gu - bw * gv) / (au * cv - bw * bw);
+            double to_v = v - (au * gv - bw * gu) / (au * cv - bw * bw);
             // At an end of the range the other direction is still free.
             const bool end_u = !round_u && (to_u <= grid.u0 || to_u >= grid.u1);
             const bool end_v = !round_v && (to_v <= grid.v0 || to_v >= grid.v1);
             if (end_u && !end_v) {
                 to_u = std::clamp(to_u, grid.u0, grid.u1);
-                to_v = v - (gv + b * (to_u - u)) / c;
+                to_v = v - (gv + bw * (to_u - u)) / cv;
             } else if (end_v && !end_u) {
                 to_v = std::clamp(to_v, grid.v0, grid.v1);
-                to_u = u - (gu + b * (to_v - v)) / a;
+                to_u = u - (gu + bw * (to_v - v)) / au;
             }
             to_u = into(to_u, grid.u0, grid.u1, round_u);
             to_v = into(to_v, grid.v0, grid.v1, round_v);
@@ -1005,6 +1122,17 @@ struct BrepFaceIndex {
         closest = first.point;
         if (support != nullptr) {
             *support = first.support;
+        }
+        // The solver behind it is made for millimetres and passes over places of a curved
+        // face in metres. The foot on the surface is the nearest point where the face has it.
+        bool known = false;
+        const auto on = foot(f, q.p, /*trimmed=*/true, known);
+        if (on && on->distance < dist - kDistEps) {
+            closest = gp_Pnt(on->point.x(), on->point.y(), on->point.z());
+            dist = on->distance;
+            if (support != nullptr) {
+                *support = faces[f];
+            }
         }
         return std::isfinite(dist);
     }

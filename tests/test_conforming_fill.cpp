@@ -350,9 +350,9 @@ TEST_CASE("conforming fill meshes a part that touches itself", "[conforming_fill
         // Two blocks that share one edge, stored once with each of them.
         Touch{{"boxes_on_edge", 5.0, 8000.0, 1e-9}, false, 2},
         // A pin that touches the edge of its plate in one point. The rim between them is
-        // stored twice, which the CAD kernel calls invalid and cannot repair.
-        Touch{{"doubled_rim", 3.0, 79.476 * 2.3 + 15.46 * 2.4 + kPi * 4.81 * 3.6, 0.03},
-              true,
+        // stored twice, which the CAD kernel calls invalid. The copy is dropped on loading.
+        Touch{{"doubled_rim", 3.0, 79.476 * 2.3 + 15.46 * 2.4 + kPi * 4.81 * 3.6, 0.01},
+              false,
               1});
     CAPTURE(c.part.part);
     const Part part = load(c.part.part);
@@ -403,6 +403,38 @@ TEST_CASE("conforming fill meshes a part that touches itself", "[conforming_fill
         bodies.insert(root(t[0]));
     }
     CHECK(static_cast<int>(bodies.size()) == c.bodies);
+}
+
+// The two copies of that rim cancelled each other out. The plate then ran on across the boss,
+// and the mesh filled the bore of the boss with a ragged plug.
+TEST_CASE("a rim that is stored twice still bounds one hole", "[conforming_fill][geom]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const Part part = load("doubled_rim");
+    const auto surface = part.cad.tessellate(2e-6, 0.05);
+    double volume = 0.0;
+    for (const auto& t : surface.triangles) {
+        volume +=
+            1e9 *
+            surface.vertices[t[0]].dot(surface.vertices[t[1]].cross(surface.vertices[t[2]])) /
+            6.0;
+    }
+    CHECK(std::abs(volume / 274.31 - 1.0) < 1e-3);
+    const double h = GENERATE(0.6e-3, 1.4e-3, 3e-3);
+    const auto mesh = fill(part, h);
+    CAPTURE(h, mesh.refused);
+    REQUIRE(mesh.ok);
+    double off = 0.0;
+    for (const auto& f : skin(mesh)) {
+        for (const auto n : f) {
+            const auto foot =
+                polymesh::geom::project_point_on_surface(part.cad, mesh.nodes[n]);
+            REQUIRE(foot);
+            off = std::max(off, foot->distance);
+        }
+    }
+    CHECK(off < 0.01 * h);
 }
 
 TEST_CASE("conforming fill gives up early on a gap that is narrow all around",

@@ -15,10 +15,12 @@
 
 #ifdef POLYMESH_WITH_OCC
 
+#include <BRepAdaptor_Curve.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepTools.hxx>
+#include <BRepTools_ReShape.hxx>
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
@@ -27,15 +29,19 @@
 #include <STEPControl_Reader.hxx>
 #include <TopAbs.hxx>
 #include <TopAbs_Orientation.hxx>
+#include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopoDS_Vertex.hxx>
+#include <TopoDS_Wire.hxx>
 #include <gp_Pnt.hxx>
 #include <gp_Trsf.hxx>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 
 #endif // POLYMESH_WITH_OCC
@@ -116,6 +122,74 @@ void fill_bbox(const TopoDS_Shape& shape, Eigen::Vector3d& lo, Eigen::Vector3d& 
                          static_cast<double>(zmax));
 }
 
+std::vector<TopoDS_Edge> edges_of(const TopoDS_Shape& wire) {
+    std::vector<TopoDS_Edge> edges;
+    for (TopExp_Explorer exp(wire, TopAbs_EDGE); exp.More(); exp.Next()) {
+        edges.push_back(TopoDS::Edge(exp.Current()));
+    }
+    return edges;
+}
+
+// Two edges drawn along one curve between the same vertices.
+bool same_line(const TopoDS_Edge& a, const TopoDS_Edge& b) {
+    if (a.IsSame(b)) {
+        return true;
+    }
+    if (BRep_Tool::Degenerated(a) || BRep_Tool::Degenerated(b)) {
+        return false;
+    }
+    TopoDS_Vertex a0, a1, b0, b1;
+    TopExp::Vertices(a, a0, a1);
+    TopExp::Vertices(b, b0, b1);
+    if (a0.IsNull() || a1.IsNull() || b0.IsNull() || b1.IsNull() ||
+        !((a0.IsSame(b0) && a1.IsSame(b1)) || (a0.IsSame(b1) && a1.IsSame(b0)))) {
+        return false;
+    }
+    const BRepAdaptor_Curve on_a(a), on_b(b);
+    const auto at = [](const BRepAdaptor_Curve& c, double s) {
+        return c.Value((1.0 - s) * c.FirstParameter() + s * c.LastParameter());
+    };
+    const double tol = std::max(BRep_Tool::Tolerance(a), BRep_Tool::Tolerance(b));
+    const auto along = [&](bool turned) {
+        return std::ranges::all_of(std::array{0.25, 0.5, 0.75}, [&](double s) {
+            return at(on_a, s).Distance(at(on_b, turned ? 1.0 - s : s)) <= tol;
+        });
+    };
+    return along(false) || along(true);
+}
+
+// Where a boss touches the edge of its plate, a union can store the rim of the boss twice on
+// the plate. Two rims of one hole cancel out: the plate then runs on across the boss, and a
+// bore in the boss seems to have a wall in it. One of them is enough.
+TopoDS_Shape without_repeated_rims(const TopoDS_Shape& shape) {
+    const Handle(BRepTools_ReShape) edit = new BRepTools_ReShape;
+    bool found = false;
+    for (TopExp_Explorer faces(shape, TopAbs_FACE); faces.More(); faces.Next()) {
+        std::vector<std::vector<TopoDS_Edge>> rims;
+        const TopoDS_Wire outline = BRepTools::OuterWire(TopoDS::Face(faces.Current()));
+        for (TopExp_Explorer exp(faces.Current(), TopAbs_WIRE); exp.More(); exp.Next()) {
+            if (exp.Current().IsSame(outline)) {
+                continue;
+            }
+            auto rim = edges_of(exp.Current());
+            const bool repeated = std::ranges::any_of(rims, [&](const auto& other) {
+                return other.size() == rim.size() &&
+                       std::ranges::all_of(rim, [&](const TopoDS_Edge& e) {
+                           return std::ranges::any_of(
+                               other, [&](const TopoDS_Edge& o) { return same_line(e, o); });
+                       });
+            });
+            if (repeated) {
+                edit->Remove(exp.Current());
+                found = true;
+            } else if (!rim.empty()) {
+                rims.push_back(std::move(rim));
+            }
+        }
+    }
+    return found ? edit->Apply(shape) : shape;
+}
+
 } // namespace
 
 struct CadModel::Impl {
@@ -136,10 +210,11 @@ CadModel CadModel::load_step(const std::filesystem::path& path) {
     if (ntrans == 0) {
         throw GeomError(std::format("STEP file '{}': failed to transfer geometry", path_str));
     }
-    const TopoDS_Shape shape = reader.OneShape();
+    TopoDS_Shape shape = reader.OneShape();
     if (shape.IsNull()) {
         throw GeomError(std::format("STEP file '{}' produced an empty shape", path_str));
     }
+    shape = without_repeated_rims(shape);
 
     CadModel model;
     model.impl_ = std::make_shared<Impl>();
@@ -161,7 +236,7 @@ CadModel CadModel::load_brep(const std::filesystem::path& path) {
     }
     CadModel model;
     model.impl_ = std::make_shared<Impl>();
-    model.impl_->shape = std::move(shape);
+    model.impl_->shape = without_repeated_rims(shape);
     model.name_ = path.filename().string();
     fill_bbox(model.impl_->shape, model.bbox_min_, model.bbox_max_);
     return model;

@@ -731,3 +731,20 @@ TEST_CASE("conforming fill meshes faces that nearly touch", "[conforming_fill]")
     CHECK(mesh.rounds <= 2);
     CHECK(mesh.tets.size() < 8000); // up to 46000 when the size fell
 }
+
+TEST_CASE("conforming fill meshes posts that run into a curved wall", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    // The gap between post and wall is 29 degrees wide in the middle of their edge, and opens
+    // towards its ends.
+    const Part part = load("posts_in_a_dome");
+    int rounds = 0;
+    for (const double h : {1.5e-3, 2e-3, 2.5e-3, 3e-3}) {
+        const auto mesh = fill(part, h);
+        CAPTURE(h, mesh.refused, mesh.rounds);
+        REQUIRE(mesh.ok);
+        rounds += mesh.rounds;
+    }
+    CHECK(rounds <= 9); // 15 when nodes were laid opposite each other all along it
+}

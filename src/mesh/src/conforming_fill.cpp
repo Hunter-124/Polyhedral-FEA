@@ -88,8 +88,12 @@ constexpr double kTinyPatch = 0.2;    // or this small beside the highest step t
 constexpr double kFacetBulge = 0.22;
 // Gap, in sizes, below which faces that run into each other share their layout.
 constexpr double kMatched = 1.2;
-constexpr double kClose = 0.25;    // the same for faces that meet nowhere, at their closest
-constexpr double kNarrow = 0.86;   // cosine of the angle, 30 degrees, below which they do
+constexpr double kClose = 0.25; // the same for faces that meet nowhere, at their closest
+// Faces meet at an angle that small where its cosine is above the first of these, 16 degrees,
+// in the middle of their edge, or above the second, 46 degrees, all along it.
+constexpr double kTangent = 0.96;
+constexpr double kNarrow = 0.70;
+constexpr double kFacing = 0.86;   // the same for faces without a common edge, 30 degrees
 constexpr double kBesideRim = 0.9; // `kEncroach` for the nodes one takes over
 // The gap up to which only the nodes of one belong on the other, and the same for two edges.
 // Beyond it no node of one lies in the ball of a facet of the other. It is less than
@@ -1166,17 +1170,29 @@ class Filler {
             if (!held(edge)) {
                 continue;
             }
-            const Vec& mid = edge.samples[edge.samples.size() / 2];
-            std::vector<std::pair<std::uint32_t, Vec>> sides;
-            for (const auto f : edge_faces_[edge.id]) {
-                const auto q = geom::project_point_on_face(cad_, f, mid);
-                if (q && !q->normal.isZero()) {
-                    sides.emplace_back(f, q->normal.normalized());
+            const std::size_t last = edge.samples.size() - 1;
+            // Where they open towards an end of the edge, nodes that face each other there are
+            // too far apart to help, and do harm next to those that do not.
+            const auto narrow = [&](std::uint32_t f, std::uint32_t g) {
+                const auto meet = [&](std::size_t i, double limit) {
+                    const auto p = geom::project_point_on_face(cad_, f, edge.samples[i]),
+                               q = geom::project_point_on_face(cad_, g, edge.samples[i]);
+                    return p && q && !p->normal.isZero() && !q->normal.isZero() &&
+                           p->normal.normalized().dot(q->normal.normalized()) < -limit;
+                };
+                if (meet(last / 2, kTangent)) {
+                    return true;
                 }
-            }
-            for (const auto& [f, n] : sides) {
-                for (const auto& [g, m] : sides) {
-                    if (f != g && n.dot(m) < -kNarrow) {
+                for (std::size_t k = 1; k < 8; ++k) {
+                    if (!meet(k * last / 8, kNarrow)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            for (const auto f : edge_faces_[edge.id]) {
+                for (const auto g : edge_faces_[edge.id]) {
+                    if (f != g && narrow(f, g)) {
                         touching_faces_[f].push_back(g);
                     }
                 }
@@ -1303,7 +1319,7 @@ class Filler {
                 // Where they touch, a node beside another one would be on top of it.
                 if (gap && gap->width > 1e-6 * h_ && gap->width < most &&
                     gap->here.normal.normalized().dot(gap->there.normal.normalized()) <
-                        -kNarrow) {
+                        -kFacing) {
                     close.push_back({f, g});
                 }
             }

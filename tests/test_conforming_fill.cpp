@@ -723,7 +723,7 @@ TEST_CASE("conforming fill meshes faces that nearly touch", "[conforming_fill]")
     }
     const auto* const name =
         GENERATE("bore_under_a_face", "bores_side_by_side", "bar_over_a_plate");
-    const double h = GENERATE(1.5e-3, 2e-3, 2.5e-3);
+    const double h = GENERATE(1.5e-3, 2e-3, 2.5e-3, 3e-3);
     const Part part = load(name);
     const auto mesh = fill(part, h);
     CAPTURE(name, h, mesh.refused, mesh.rounds, mesh.tets.size());

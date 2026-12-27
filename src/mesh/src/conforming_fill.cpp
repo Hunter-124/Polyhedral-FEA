@@ -88,10 +88,13 @@ constexpr double kTinyPatch = 0.2;    // or this small beside the highest step t
 constexpr double kFacetBulge = 0.22;
 // Gap, in sizes, below which faces that run into each other share their layout.
 constexpr double kMatched = 1.2;
-constexpr double kClose = 0.25;      // the same for faces that meet nowhere, at their closest
-constexpr double kSideBySide = 0.6;  // and for two edges, along the part where they are
-constexpr double kNarrow = 0.86;     // cosine of the angle, 30 degrees, below which they do
-constexpr double kBesideRim = 0.9;   // `kEncroach` for the nodes one takes over
+constexpr double kClose = 0.25;    // the same for faces that meet nowhere, at their closest
+constexpr double kNarrow = 0.86;   // cosine of the angle, 30 degrees, below which they do
+constexpr double kBesideRim = 0.9; // `kEncroach` for the nodes one takes over
+// The gap up to which only the nodes of one belong on the other, and the same for two edges.
+// Beyond it no node of one lies in the ball of a facet of the other. It is less than
+// `kMatched`: straight across, a curved face is further away than at its closest.
+constexpr double kSideBySide = 0.6;
 constexpr double kSameWay = 0.97;    // cosine between edges that leave a vertex the same way
 constexpr double kMatchedPack = 0.5; // least node spacing of what one takes over, in sizes
 // A facet across the seam of two faces: how far it may leave them, in its longest side.
@@ -1179,10 +1182,12 @@ class Filler {
                 }
             }
         }
+        apart_.clear();
         const auto close = close_faces();
         for (const auto& [f, g] : close) {
             touching_faces_[f].push_back(g);
             touching_faces_[g].push_back(f);
+            apart_.insert(pair_key(f, g));
         }
         layer_.assign(topo_.faces.size(), 0);
         for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
@@ -1940,7 +1945,8 @@ class Filler {
         const auto shared = [&](const Vec& p, double s) {
             return std::ranges::any_of(touching_faces_[face.id], [&](std::uint32_t g) {
                 const auto q = g < face.id ? on_face(g, p) : std::nullopt;
-                return q && q->distance < kMatched * s;
+                const bool apart = apart_.contains(pair_key(face.id, g));
+                return q && q->distance < (apart ? kSideBySide : kMatched) * s;
             });
         };
         const auto place = [&](const Vec& guess, const Vec& way, double pack = kPack) {
@@ -3863,6 +3869,7 @@ class Filler {
     std::vector<std::uint32_t> edge_cad_; // the CAD id of each edge; a divided one has several
     std::vector<LeftOutStep> left_out_;
     std::vector<std::vector<std::uint32_t>> touching_faces_; // of a face, at no angle
+    std::unordered_set<std::uint64_t> apart_; // the pairs of these without a common edge
     std::vector<std::vector<std::uint32_t>> facing_; // edges of a touching face, for each edge
     std::vector<std::vector<Beside>> side_by_side_;  // edges close to it in its middle
     std::vector<std::vector<std::uint32_t>> chains_; // the nodes along each edge

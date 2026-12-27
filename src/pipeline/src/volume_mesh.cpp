@@ -1240,7 +1240,7 @@ volume_mesh_impl(const Model& model, double h, VolumeMesher mesher, int skin_lay
             out.conforming_refused = fill.refused;
             if (fill.ok) {
                 fill_h = size;
-                out.absorbed_faces = fill.absorbed_faces;
+                out.left_out = fill.left_out;
                 out.mesh.nodes = std::move(fill.nodes);
                 out.mesh.elements.reserve(fill.tets.size());
                 for (const auto& tet : fill.tets) {
@@ -1253,10 +1253,10 @@ volume_mesh_impl(const Model& model, double h, VolumeMesher mesher, int skin_lay
                     "{} rounds, {} places refined, minQ={:.3f}",
                     out.mesh.elements.size(), size, fill.h_min, fill.rounds,
                     fill.refined_places, fill.q_min);
-                if (!fill.absorbed_faces.empty()) {
+                if (!fill.left_out.empty()) {
                     out.mesher_note +=
                         std::format(", {} faces left out as steps under {:.3g} m",
-                                    fill.absorbed_faces.size(), 0.05 * size);
+                                    fill.left_out.size(), 0.05 * size);
                 }
                 if (!fill.left_open.empty()) {
                     const Eigen::Vector3d& at = fill.left_open.front();

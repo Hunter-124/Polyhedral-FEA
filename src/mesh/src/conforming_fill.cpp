@@ -675,7 +675,7 @@ class Filler {
                 cut = true;
             }
             if (cut) {
-                drop_if_gone(f);
+                drop_if_gone(f, kHair * h_);
             }
         }
         for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
@@ -955,17 +955,17 @@ class Filler {
                 replace(keep_a ? b.id : a.id, keep_a ? a.id : b.id, f, width, faces_at);
             }
         }
-        drop_if_gone(f);
+        drop_if_gone(f, width);
     }
-    // A face without an edge left is not a face of the mesh any more.
-    void drop_if_gone(std::uint32_t f) {
+    // A face without an edge left, `width` across, is not a face of the mesh any more.
+    void drop_if_gone(std::uint32_t f, double width) {
         auto& face = topo_.faces[f];
         face.edge_ids = held_edges(f);
         if (face.edge_ids.empty()) {
             face.area = 0.0;
             face.samples.clear();
             face.kappa_samples.clear();
-            absorbed_.push_back(f);
+            left_out_.push_back({f, width, width / kLedge});
         }
     }
     // Edge `gone` is drawn along edge `kept` from now on, and face `f` lies between them no
@@ -3412,7 +3412,7 @@ class Filler {
             }
         }
         out.q_min = worst();
-        out.absorbed_faces = absorbed_;
+        out.left_out = left_out_;
         out.h_min = size_.least();
         if (out.tets.empty()) {
             out.refused = "no tetrahedron lies inside the part";
@@ -3581,7 +3581,7 @@ class Filler {
     std::vector<std::uint32_t> vertex_id_; // the CAD id of each vertex that is left
     std::vector<std::uint32_t> merged_;    // where each CAD vertex went, itself when it stayed
     std::vector<std::uint32_t> edge_cad_; // the CAD id of each edge; a divided one has several
-    std::vector<std::uint32_t> absorbed_; // faces left out as steps
+    std::vector<LeftOutStep> left_out_;
     std::vector<std::vector<std::uint32_t>> touching_faces_; // of a face, at no angle
     std::vector<std::vector<std::uint32_t>> facing_; // edges of a touching face, for each edge
     std::vector<std::vector<std::uint32_t>> chains_; // the nodes along each edge

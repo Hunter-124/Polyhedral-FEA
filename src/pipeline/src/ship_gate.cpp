@@ -1518,8 +1518,8 @@ void enforce_feature_resolution(const Model& model, VolumeMeshOutput& output,
         if (!feature_face[face_id] || face_has_patch[face_id]) {
             continue;
         }
-        if (std::find(output.absorbed_faces.begin(), output.absorbed_faces.end(), face_id) !=
-                output.absorbed_faces.end() &&
+        if (std::any_of(output.left_out.begin(), output.left_out.end(),
+                        [&](const auto& step) { return step.face == face_id; }) &&
             face_distance[face_id] <= limit) {
             continue;
         }

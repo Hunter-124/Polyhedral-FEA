@@ -26,6 +26,13 @@
 
 namespace polymesh::mesh {
 
+/// A CAD face without a facet: a step in the skin far lower than an element.
+struct LeftOutStep {
+    std::uint32_t face = 0;
+    double height = 0.0;
+    double drawn_below = 0.0; ///< requested size from which down the mesh keeps the step
+};
+
 struct ConformingFillOutput {
     bool ok = false;
     std::string refused;    ///< why there is no mesh, when `ok` is false
@@ -38,8 +45,7 @@ struct ConformingFillOutput {
     std::size_t refined_places = 0; ///< places where the size had to be lowered
     double h_min = 0.0;             ///< smallest size used
     double q_min = 0.0;             ///< smallest tetrahedron shape quality
-    /// CAD faces without a facet: steps in the skin far lower than an element.
-    std::vector<std::uint32_t> absorbed_faces;
+    std::vector<LeftOutStep> left_out;
     /// Places where two faces touch, so that no element size draws the gap or the wall between
     /// them. The mesh holds the part everywhere else.
     std::vector<Eigen::Vector3d> left_open;

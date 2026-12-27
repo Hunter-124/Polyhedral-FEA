@@ -11,6 +11,7 @@
 #include "geom/cad_model.hpp"
 #include "geom/cad_topology.hpp"
 #include "geom/tri_surface.hpp"
+#include "mesh/conforming_fill.hpp"
 #include "mesh/hybrid_fill.hpp"
 #include "mesh/mixed_fill.hpp"
 #include "mesh/surface_project.hpp"
@@ -577,9 +578,8 @@ struct VolumeMeshOutput {
     bool conforming = false;
     /// Graded tet only: why the lattice fill was used instead; empty when it was not.
     std::string conforming_refused;
-    /// Conforming fill only: CAD faces left out because they are steps far lower than an
-    /// element.
-    std::vector<std::uint32_t> absorbed_faces;
+    /// Conforming fill only: steps in the skin far lower than an element.
+    std::vector<mesh::LeftOutStep> left_out;
     /// Effective linear edge scale used by exact curved-boundary projection.
     double geometry_h = 0.0;
     /// Background lattice floor actually imposed by the allocation budget.

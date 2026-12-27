@@ -470,18 +470,23 @@ TEST_CASE("conforming fill leaves out a step far lower than an element", "[confo
     struct Step {
         Case part;
         std::size_t faces;
+        double height_mm;
     };
-    const auto [c, faces] =
-        GENERATE(Step{{"ledge_block", 4.0, 8024.036, 0.005}, 1},
-                 Step{{"ledge_block", 2.0, 8024.036, 0.005}, 1},
-                 Step{{"ledge_shaft", 4.0, 4036.3465, 0.04}, 1},
+    const auto [c, faces, height_mm] =
+        GENERATE(Step{{"ledge_block", 4.0, 8024.036, 0.005}, 1, 0.03},
+                 Step{{"ledge_block", 2.0, 8024.036, 0.005}, 1, 0.03},
+                 Step{{"ledge_shaft", 4.0, 4036.3465, 0.04}, 1, 0.03},
                  // A round groove that ends ten microns below the top, beside a sharp edge.
-                 Step{{"u_groove", 3.0, 3612.8453, 0.01}, 2});
+                 Step{{"u_groove", 3.0, 3612.8453, 0.01}, 2, 0.01});
     CAPTURE(c.part, c.h_mm);
     const auto mesh = fill(load(c.part), 1e-3 * c.h_mm);
     CAPTURE(mesh.refused, mesh.tets.size(), mesh.h_min, mesh.q_min);
     REQUIRE(mesh.ok);
-    CHECK(mesh.absorbed_faces.size() == faces);
+    CHECK(mesh.left_out.size() == faces);
+    for (const auto& step : mesh.left_out) {
+        CHECK(std::abs(1e3 * step.height - height_mm) < 1e-4);
+        CHECK(step.drawn_below <= 1e-3 * c.h_mm);
+    }
     CHECK(mesh.tets.size() < 20000);
     CHECK(mesh.q_min > 0.05);
     double volume = 0.0;
@@ -501,6 +506,23 @@ TEST_CASE("conforming fill leaves out a step far lower than an element", "[confo
                       [](const auto& use) { return use.second == 2; }));
 }
 
+TEST_CASE("conforming fill keeps a step below the size it reports for it",
+          "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const Part part = load("ledge_shaft");
+    const auto coarse = fill(part, 4e-3);
+    REQUIRE(coarse.ok);
+    REQUIRE(coarse.left_out.size() == 1);
+    const double drawn_below = coarse.left_out.front().drawn_below;
+    CAPTURE(drawn_below);
+    CHECK(fill(part, 1.02 * drawn_below).left_out.size() == 1);
+    const auto fine = fill(part, 0.98 * drawn_below);
+    REQUIRE(fine.ok);
+    CHECK(fine.left_out.empty());
+}
+
 // The rim of a thin plate is as narrow as such a step, but the skin turns back behind it.
 TEST_CASE("conforming fill keeps the rim of a thin plate", "[conforming_fill]") {
     if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
@@ -511,7 +533,7 @@ TEST_CASE("conforming fill keeps the rim of a thin plate", "[conforming_fill]") 
     const auto mesh = fill(load("thin_plate"), h);
     CAPTURE(h, mesh.refused, mesh.tets.size());
     REQUIRE(mesh.ok);
-    CHECK(mesh.absorbed_faces.empty());
+    CHECK(mesh.left_out.empty());
     double volume = 0.0;
     for (const auto& t : mesh.tets) {
         volume += 1e9 * tet_volume(mesh, t);

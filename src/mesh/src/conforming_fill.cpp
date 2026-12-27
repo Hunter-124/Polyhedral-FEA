@@ -32,6 +32,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace polymesh::mesh {
 
@@ -101,6 +102,11 @@ struct Segment {
 class BoxTree {
   public:
     template <class BoxOf> void build(std::size_t n, const BoxOf& box_of) {
+        build(n, box_of, [](std::size_t) { return 0.0; });
+    }
+    // The same for `lowest`, with the value of item i at no distance from it.
+    template <class BoxOf, class ValueOf>
+    void build(std::size_t n, const BoxOf& box_of, const ValueOf& value_of) {
         order_.resize(n);
         boxes_.resize(n);
         for (std::size_t i = 0; i < n; ++i) {
@@ -109,8 +115,44 @@ class BoxTree {
         }
         nodes_.clear();
         if (n > 0) {
-            split(0, static_cast<std::uint32_t>(n));
+            split(0, static_cast<std::uint32_t>(n), value_of);
         }
+    }
+    // The least value(item) at `p`, or `best` where none is lower. The value of an item grows
+    // by at least `growth` times the distance of `p` from its box.
+    template <class Value>
+    [[nodiscard]] double lowest(const Vec& p, double growth, double best,
+                                const Value& value) const {
+        if (nodes_.empty()) {
+            return best;
+        }
+        const auto bound = [&](std::uint32_t id) {
+            return nodes_[id].least + growth * nodes_[id].box.exteriorDistance(p);
+        };
+        std::array<std::pair<double, std::uint32_t>, 96> stack{};
+        std::size_t top = 0;
+        stack[top++] = {bound(0), 0};
+        while (top > 0) {
+            const auto [low, id] = stack[--top];
+            if (!(low < best)) {
+                continue;
+            }
+            const Node& node = nodes_[id];
+            if (node.right == 0) {
+                for (std::uint32_t i = node.begin; i < node.end; ++i) {
+                    best = std::min(best, value(order_[i]));
+                }
+                continue;
+            }
+            std::pair<double, std::uint32_t> first{bound(node.left), node.left};
+            std::pair<double, std::uint32_t> second{bound(node.right), node.right};
+            if (second.first < first.first) {
+                std::swap(first, second);
+            }
+            stack[top++] = second;
+            stack[top++] = first;
+        }
+        return best;
     }
     // Calls visit(item) for every leaf item whose node box passes `keep(box)`.
     template <class Keep, class Visit> void walk(const Keep& keep, const Visit& visit) const {
@@ -140,17 +182,22 @@ class BoxTree {
   private:
     struct Node {
         Eigen::AlignedBox3d box;
+        double least = 0.0;
         std::uint32_t begin = 0, end = 0, left = 0, right = 0;
     };
-    std::uint32_t split(std::uint32_t begin, std::uint32_t end) {
+    template <class ValueOf>
+    std::uint32_t split(std::uint32_t begin, std::uint32_t end, const ValueOf& value_of) {
         const auto id = static_cast<std::uint32_t>(nodes_.size());
         nodes_.push_back({});
         Eigen::AlignedBox3d box, mids;
+        double least = std::numeric_limits<double>::infinity();
         for (std::uint32_t i = begin; i < end; ++i) {
+            least = std::min(least, value_of(order_[i]));
             box.extend(boxes_[order_[i]]);
             mids.extend(boxes_[order_[i]].center());
         }
         nodes_[id].box = box;
+        nodes_[id].least = least;
         nodes_[id].begin = begin;
         nodes_[id].end = end;
         if (end - begin > 6) {
@@ -163,8 +210,8 @@ class BoxTree {
                                  const double cy = boxes_[y].center()[axis];
                                  return cx != cy ? cx < cy : x < y;
                              });
-            const std::uint32_t left = split(begin, half);
-            const std::uint32_t right = split(half, end);
+            const std::uint32_t left = split(begin, half, value_of);
+            const std::uint32_t right = split(half, end, value_of);
             nodes_[id].left = left;
             nodes_[id].right = right;
         }
@@ -175,33 +222,55 @@ class BoxTree {
     std::vector<Node> nodes_;
 };
 
-// Points that can be added one at a time and searched within a radius.
+// Points that can be added one at a time and searched within a radius. Cells far smaller than
+// the radius would take most of the time: a face with one tiny rim side has nodes a hundred
+// times as far apart elsewhere. So there are grids with cells from `least` to `most`, each
+// twice as large as the last, and a search takes the one that fits its radius.
 class PointGrid {
   public:
-    explicit PointGrid(double cell) : inv_(1.0 / cell) {}
-    void add(std::uint32_t id, const Vec& p) { cells_[key(cell(p))].push_back(id); }
-    template <class Visit> void near(const Vec& p, double radius, const Visit& visit) const {
-        const Eigen::Vector3i lo = cell(p - Vec::Constant(radius));
-        const Eigen::Vector3i hi = cell(p + Vec::Constant(radius));
+    PointGrid(double least, double most) {
+        levels_.push_back({least, {}});
+        while (levels_.back().cell < most) {
+            levels_.push_back({2.0 * levels_.back().cell, {}});
+        }
+    }
+    void add(std::uint32_t id, const Vec& p) {
+        for (Level& level : levels_) {
+            level.cells[key(level.at(p))].push_back(id);
+        }
+    }
+    // True when hit(id) is for one of the points within `radius`. It is asked for others
+    // nearby too.
+    template <class Hit>
+    [[nodiscard]] bool any_near(const Vec& p, double radius, const Hit& hit) const {
+        std::size_t k = 0;
+        while (k + 1 < levels_.size() && levels_[k].cell < radius) {
+            ++k;
+        }
+        const Level& level = levels_[k];
+        const Eigen::Vector3i lo = level.at(p - Vec::Constant(radius));
+        const Eigen::Vector3i hi = level.at(p + Vec::Constant(radius));
         for (int x = lo.x(); x <= hi.x(); ++x) {
             for (int y = lo.y(); y <= hi.y(); ++y) {
                 for (int z = lo.z(); z <= hi.z(); ++z) {
-                    const auto it = cells_.find(key({x, y, z}));
-                    if (it == cells_.end()) {
-                        continue;
-                    }
-                    for (const auto id : it->second) {
-                        visit(id);
+                    const auto it = level.cells.find(key({x, y, z}));
+                    if (it != level.cells.end() && std::ranges::any_of(it->second, hit)) {
+                        return true;
                     }
                 }
             }
         }
+        return false;
     }
 
   private:
-    [[nodiscard]] Eigen::Vector3i cell(const Vec& p) const {
-        return (p * inv_).array().floor().cast<int>();
-    }
+    struct Level {
+        double cell;
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells;
+        [[nodiscard]] Eigen::Vector3i at(const Vec& p) const {
+            return (p / cell).array().floor().cast<int>();
+        }
+    };
     static std::uint64_t key(const Eigen::Vector3i& c) {
         const auto part = [](int v) {
             return static_cast<std::uint64_t>(static_cast<std::uint32_t>(v + (1 << 20)) &
@@ -209,8 +278,7 @@ class PointGrid {
         };
         return part(c.x()) << 42U | part(c.y()) << 21U | part(c.z());
     }
-    double inv_;
-    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells_;
+    std::vector<Level> levels_;
 };
 
 // Inside test by counting crossings of three skew rays with the tessellation.
@@ -229,23 +297,16 @@ class InsideTest {
         static const std::array<Vec, 3> rays{Vec(0.8191, 0.4327, 0.3767).normalized(),
                                              Vec(-0.3121, 0.8712, -0.3787).normalized(),
                                              Vec(0.2719, -0.3911, 0.8793).normalized()};
-        int votes = 0;
-        for (const Vec& ray : rays) {
-            votes += crossings(p, ray) % 2;
-        }
-        return votes >= 2;
+        const bool first = crossings(p, rays[0]) % 2 == 1;
+        const bool second = crossings(p, rays[1]) % 2 == 1;
+        return first == second ? first : crossings(p, rays[2]) % 2 == 1;
     }
     [[nodiscard]] double distance(const Vec& p, double limit) const {
-        double best = limit;
-        tree_.walk(
-            [&](const Eigen::AlignedBox3d& box) { return box.exteriorDistance(p) < best; },
-            [&](std::uint32_t t) {
-                const auto& f = surface_.triangles[t];
-                best = std::min(best, tri_distance(p, surface_.vertices[f[0]],
-                                                   surface_.vertices[f[1]],
-                                                   surface_.vertices[f[2]]));
-            });
-        return best;
+        return tree_.lowest(p, 1.0, limit, [&](std::uint32_t t) {
+            const auto& f = surface_.triangles[t];
+            return tri_distance(p, surface_.vertices[f[0]], surface_.vertices[f[1]],
+                                surface_.vertices[f[2]]);
+        });
     }
 
   private:
@@ -333,8 +394,10 @@ class SizeField {
         });
     }
     void rebuild() {
-        tree_.build(places_.size(),
-                    [&](std::size_t i) { return Eigen::AlignedBox3d(places_[i].first); });
+        tree_.build(
+            places_.size(),
+            [&](std::size_t i) { return Eigen::AlignedBox3d(places_[i].first); },
+            [&](std::size_t i) { return places_[i].second; });
         least_ = h_;
         for (const auto& [p, size] : places_) {
             least_ = std::min(least_, size);
@@ -348,15 +411,9 @@ class SizeField {
                              best =
                                  std::max(best, std::min(h_, step.size - off_step(step, p)));
                          });
-        tree_.walk(
-            [&](const Eigen::AlignedBox3d& box) {
-                return least_ + kGrowth * box.exteriorDistance(p) < best;
-            },
-            [&](std::uint32_t i) {
-                best = std::min(best,
-                                places_[i].second + kGrowth * (places_[i].first - p).norm());
-            });
-        return best;
+        return tree_.lowest(p, kGrowth, best, [&](std::uint32_t i) {
+            return places_[i].second + kGrowth * (places_[i].first - p).norm();
+        });
     }
     [[nodiscard]] double least() const { return least_; }
     [[nodiscard]] std::size_t count() const { return places_.size(); }
@@ -1369,7 +1426,7 @@ class Filler {
         for (const auto i : rim) {
             cell = std::min(cell, points_[i].size);
         }
-        PointGrid grid(std::max(cell, 0.05 * h_));
+        PointGrid grid(std::max(cell, 0.05 * h_), h_);
         std::deque<std::pair<std::uint32_t, Vec>> front; // node and the way it was reached
         for (const auto i : rim) {
             grid.add(i, points_[i].p);
@@ -1383,14 +1440,13 @@ class Filler {
             if (q->distance > 0.6 * s) {
                 return;
             }
-            bool free = true;
-            grid.near(q->point, kPack * s, [&](std::uint32_t i) {
-                free = free && (node(i).p - q->point).norm() >=
-                                   kPack * kTie * std::min(s, std::max(node(i).size, 0.7 * s));
-            });
-            if (!free) {
+            if (grid.any_near(q->point, kPack * s, [&](std::uint32_t i) {
+                    return (node(i).p - q->point).norm() <
+                           kPack * kTie * std::min(s, std::max(node(i).size, 0.7 * s));
+                })) {
                 return;
             }
+            bool free = true;
             seg_tree.walk(
                 [&](const Eigen::AlignedBox3d& box) { return free && box.contains(q->point); },
                 [&](std::uint32_t i) {
@@ -1666,7 +1722,11 @@ class Filler {
             }
         }
         std::sort(sides.begin(), sides.end(), [](const Side& a, const Side& b) {
-            return std::tie(a.nodes, a.cell) < std::tie(b.nodes, b.cell);
+            const auto key = [](const Side& s) {
+                return std::pair(static_cast<std::uint64_t>(s.nodes[0]) << 32U | s.nodes[1],
+                                 static_cast<std::uint64_t>(s.nodes[2]) << 32U | s.cell);
+            };
+            return key(a) < key(b);
         });
         const auto outer = static_cast<std::uint32_t>(all_.size()); // beyond the hull
         std::vector<std::uint32_t> to(all_.size() + 1);
@@ -1724,13 +1784,19 @@ class Filler {
         }
         const auto thin = [&](std::uint32_t r) { return firm_in[r] == 0 && firm_out[r] == 0; };
         std::vector<char> taken(all_.size(), 0);
-        std::unordered_set<std::uint64_t> drawn;
+        std::unordered_set<std::uint64_t> drawn; // of the sides that can be part of an edge
+        const auto on_edge = [&](std::uint32_t n) {
+            return points_[n].kind == BoundarySupportKind::kCadVertex ||
+                   points_[n].kind == BoundarySupportKind::kCadEdge;
+        };
         const auto take = [&](std::uint32_t i) {
             const Tet& t = all_[i];
             taken[i] = 1;
             for (std::size_t a = 0; a < 4; ++a) {
-                for (std::size_t b = a + 1; b < 4; ++b) {
-                    drawn.insert(pair_key(t[a], t[b]));
+                for (std::size_t b = a + 1; b < 4 && on_edge(t[a]); ++b) {
+                    if (on_edge(t[b])) {
+                        drawn.insert(pair_key(t[a], t[b]));
+                    }
                 }
             }
         };
@@ -1820,13 +1886,20 @@ class Filler {
             }
             // The facets around each such line, in a fixed order.
             std::map<std::uint64_t, std::vector<std::size_t>> around;
+            for (const auto& [key, skins] : count) {
+                if (skins > 2 && !touching_.contains(key)) {
+                    around.try_emplace(key);
+                }
+            }
+            if (around.empty()) {
+                break;
+            }
             for (std::size_t k = 0; k < pairs.size(); ++k) {
                 const auto& f = known_[k].first;
                 for (const auto key :
                      {pair_key(f[0], f[1]), pair_key(f[1], f[2]), pair_key(f[0], f[2])}) {
-                    const auto it = count.find(key);
-                    if (it != count.end() && it->second > 2 && !touching_.contains(key)) {
-                        around[key].push_back(k);
+                    if (const auto it = around.find(key); it != around.end()) {
+                        it->second.push_back(k);
                     }
                 }
             }
@@ -2416,7 +2489,10 @@ class Filler {
         stuck_.assign(points_.size(), -1.0);
         for (int pass = 0; pass < 24; ++pass) {
             index_stars();
-            const std::size_t changed = exchange() + move_nodes();
+            // One after the other: in a sum the compiler picks which goes first, and with it
+            // the mesh.
+            std::size_t changed = exchange();
+            changed += move_nodes();
             tets_.erase(std::remove_if(tets_.begin(), tets_.end(),
                                        [](const Tet& t) { return t[0] == t[1]; }),
                         tets_.end());
@@ -2896,10 +2972,14 @@ class Filler {
     // Moves single nodes of poor tetrahedra to the best of a fixed set of trial places.
     // Vertex and edge nodes stay; face nodes stay on their face.
     std::size_t move_nodes() {
-        const auto star_cost = [&](std::uint32_t n) {
+        // Costs only add up, so a place is given up once it reaches `enough`.
+        const auto star_cost = [&](std::uint32_t n, double enough = kInf) {
             double sum = 0.0;
             for (const auto t : star_[n]) {
                 sum += cost(tets_[t]);
+                if (sum >= enough) {
+                    break;
+                }
             }
             return sum;
         };
@@ -2935,11 +3015,11 @@ class Filler {
                 // A node of a curved face tries its places in the plane that touches the face
                 // there, and only the best one is brought back onto the face.
                 const bool curved = sliding && flats_[point.id].normal.isZero();
+                Vec up = Vec::Zero();
                 for (double step = 0.3 * point.size; step > 0.02 * point.size; step *= 0.5) {
                     const Vec from = point.p;
                     Vec to = from;
-                    Vec up = Vec::Zero();
-                    if (curved) {
+                    if (curved && up.isZero()) {
                         const auto q = geom::foot_on_face(cad_, point.id, from, false);
                         if (!q || q->normal.isZero()) {
                             break;
@@ -2962,7 +3042,7 @@ class Filler {
                             p -= (p - flat.origin).dot(flat.normal) * flat.normal;
                         }
                         point.p = p;
-                        const double q = star_cost(n);
+                        const double q = star_cost(n, 0.999 * best);
                         if (q < 0.999 * best) {
                             best = q;
                             to = p;
@@ -2981,7 +3061,10 @@ class Filler {
                         point.p = from;
                         break;
                     }
-                    moved += to != from ? 1U : 0U;
+                    if (to != from) {
+                        ++moved;
+                        up.setZero(); // the face may have turned there
+                    }
                 }
                 stuck_[n] = star_cost(n);
             }

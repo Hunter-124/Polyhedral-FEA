@@ -88,6 +88,8 @@ constexpr double kTinyPatch = 0.2;    // or this small beside the highest step t
 constexpr double kFacetBulge = 0.22;
 // Gap, in sizes, below which faces that run into each other share their layout.
 constexpr double kMatched = 1.2;
+constexpr double kClose = 0.25;      // the same for faces that meet nowhere, at their closest
+constexpr double kSideBySide = 0.6;  // and for two edges, along the part where they are
 constexpr double kNarrow = 0.86;     // cosine of the angle, 30 degrees, below which they do
 constexpr double kBesideRim = 0.9;   // `kEncroach` for the nodes one takes over
 constexpr double kSameWay = 0.97;    // cosine between edges that leave a vertex the same way
@@ -1177,6 +1179,11 @@ class Filler {
                 }
             }
         }
+        const auto close = close_faces();
+        for (const auto& [f, g] : close) {
+            touching_faces_[f].push_back(g);
+            touching_faces_[g].push_back(f);
+        }
         layer_.assign(topo_.faces.size(), 0);
         for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
             auto& others = touching_faces_[f];
@@ -1201,6 +1208,146 @@ class Filler {
                 }
             }
         }
+        side_by_side_.assign(topo_.edges.size(), {});
+        for (const auto& [f, g] : close) {
+            for (const auto e : held_edges(f)) {
+                for (const auto o : held_edges(g)) {
+                    const auto spots = e != o ? side_by_side(e, o) : std::nullopt;
+                    if (spots) {
+                        side_by_side_[e].push_back({o, (*spots)[0], (*spots)[1]});
+                        side_by_side_[o].push_back({e, (*spots)[1], (*spots)[0]});
+                    }
+                }
+            }
+        }
+    }
+    // Faces that come close to each other without a common edge: a bore just under a face, or
+    // two bores side by side. One of the two is curved; two flat faces are as close all over.
+    [[nodiscard]] std::vector<std::array<std::uint32_t, 2>> close_faces() const {
+        const double most = kClose * h_;
+        std::vector<Eigen::AlignedBox3d> boxes(topo_.faces.size());
+        std::vector<std::vector<Vec>> spots(topo_.faces.size());
+        std::vector<std::vector<std::uint32_t>> rims(topo_.faces.size());
+        for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
+            spots[f] = topo_.faces[f].samples;
+            rims[f] = held_edges(f);
+            for (const auto e : rims[f]) {
+                const auto& along = topo_.edges[e].samples;
+                spots[f].insert(spots[f].end(), along.begin(), along.end());
+            }
+            for (const Vec& p : spots[f]) {
+                boxes[f].extend(p);
+            }
+        }
+        std::vector<std::array<std::uint32_t, 2>> close;
+        for (std::uint32_t g = 0; g < topo_.faces.size(); ++g) {
+            for (std::uint32_t f = 0; f < g; ++f) {
+                if (boxes[f].isEmpty() || boxes[g].isEmpty() ||
+                    boxes[f].exteriorDistance(boxes[g]) > most ||
+                    (topo_.faces[f].kind == geom::CadSurfaceKind::kPlane &&
+                     topo_.faces[g].kind == geom::CadSurfaceKind::kPlane) ||
+                    std::ranges::any_of(rims[f], [&](std::uint32_t e) {
+                        return std::ranges::count(rims[g], e) > 0;
+                    })) {
+                    continue;
+                }
+                double least = kInf;
+                Vec at = Vec::Zero();
+                for (const Vec& p : spots[f]) {
+                    for (const Vec& q : spots[g]) {
+                        if ((p - q).squaredNorm() < least) {
+                            least = (p - q).squaredNorm();
+                            at = p;
+                        }
+                    }
+                }
+                // From the closest two samples towards the closest spot. Across a gap that is
+                // almost a parabola, whose lowest point three gaps give.
+                struct Gap {
+                    geom::ProjectResult here, there;
+                    double width = 0.0;
+                };
+                const auto gap_at = [&](const Vec& p) -> std::optional<Gap> {
+                    const auto there = geom::project_point_on_face(cad_, g, p);
+                    const auto here = there
+                                          ? geom::project_point_on_face(cad_, f, there->point)
+                                          : std::nullopt;
+                    if (!here) {
+                        return std::nullopt;
+                    }
+                    return Gap{*here, *there, (here->point - there->point).norm()};
+                };
+                auto gap = gap_at(at);
+                for (int pass = 0; pass < 8 && gap; ++pass) {
+                    const Vec way = gap->here.point - at;
+                    if (way.norm() < 1e-6 * most) {
+                        break;
+                    }
+                    const Vec step = 0.2 * most * way.normalized();
+                    const auto next = gap_at(at + step), last = gap_at(at + 2.0 * step);
+                    const double bend =
+                        next && last ? gap->width - 2.0 * next->width + last->width : 0.0;
+                    at = gap->here.point;
+                    if (bend > 0.0) {
+                        const double steps =
+                            0.5 * (3.0 * gap->width - 4.0 * next->width + last->width) / bend;
+                        at += std::clamp(steps, 0.0, 20.0) * step;
+                    }
+                    gap = gap_at(at);
+                }
+                // Where they touch, a node beside another one would be on top of it.
+                if (gap && gap->width > 1e-6 * h_ && gap->width < most &&
+                    gap->here.normal.normalized().dot(gap->there.normal.normalized()) <
+                        -kNarrow) {
+                    close.push_back({f, g});
+                }
+            }
+        }
+        return close;
+    }
+    // The closest spots of two edges that run the same way there, a small gap apart.
+    [[nodiscard]] std::optional<std::array<Vec, 2>> side_by_side(std::uint32_t e,
+                                                                 std::uint32_t o) const {
+        const auto& s = topo_.edges[e].samples;
+        double least = kInf;
+        std::size_t at = 0;
+        for (std::size_t i = 1; i < s.size(); ++i) {
+            const OnEdge here = nearest_on(o, s[i]), before = nearest_on(o, s[i - 1]);
+            const double gap = std::min(here.distance, before.distance);
+            if (gap < std::min(least, kClose * h_) &&
+                std::abs((here.point - before.point)
+                             .normalized()
+                             .dot((s[i] - s[i - 1]).normalized())) > 0.9) {
+                least = gap;
+                at = here.distance < before.distance ? i : i - 1;
+            }
+        }
+        if (least == kInf) {
+            return std::nullopt;
+        }
+        // Between the samples beside that one, by golden section.
+        const auto spots = [&](double d) -> std::optional<std::array<Vec, 2>> {
+            const auto i = static_cast<std::size_t>(d);
+            const Vec p = i + 1 < s.size()
+                              ? Vec(s[i] + (d - static_cast<double>(i)) * (s[i + 1] - s[i]))
+                              : s[i];
+            const auto a = geom::project_point_on_edge(cad_, edge_cad_[e], p);
+            const auto b =
+                a ? geom::project_point_on_edge(cad_, edge_cad_[o], a->point) : std::nullopt;
+            return b ? std::optional(std::array<Vec, 2>{a->point, b->point}) : std::nullopt;
+        };
+        const auto gap = [&](double d) {
+            const auto both = spots(d);
+            return both ? ((*both)[0] - (*both)[1]).norm() : kInf;
+        };
+        double lo = at > 0 ? static_cast<double>(at) - 1.0 : 0.0;
+        double hi = static_cast<double>(std::min(at + 1, s.size() - 1));
+        constexpr double kGolden = 0.6180339887498949;
+        for (int pass = 0; pass < 32; ++pass) {
+            const double a = hi - kGolden * (hi - lo), b = lo + kGolden * (hi - lo);
+            (gap(a) < gap(b) ? hi : lo) = gap(a) < gap(b) ? b : a;
+        }
+        return spots(0.5 * (lo + hi));
     }
 
     // ---- sizes known before the first layout ------------------------------
@@ -1378,6 +1525,94 @@ class Filler {
         }
         return false;
     }
+    struct Beside {
+        std::uint32_t edge;
+        Vec here, there; // the closest spots, on this edge and on the other
+    };
+    // Goes outwards along an edge that is laid, from the node next to the closest spot, and
+    // marks a place opposite each node. A side between two nodes of one edge exists when no
+    // node of the other lies in its ball: seen from a node, the one opposite has to be at a
+    // right angle or more to the one before that. So it goes where both angles are the same.
+    template <class Where, class Nearest, class Clear>
+    void copy_nodes(const std::vector<std::uint32_t>& laid, const Beside& beside, bool closed,
+                    double total, const Where& where, const Nearest& nearest,
+                    const Clear& clear, std::vector<double>& marks) const {
+        if (laid.size() < 2) {
+            return; // laid later, beside this one
+        }
+        const auto n = static_cast<std::ptrdiff_t>(laid.size()) - 1; // sides
+        const bool ring = laid.front() == laid.back();
+        const auto node = [&](std::ptrdiff_t i) -> const Vec& {
+            return points_[laid[static_cast<std::size_t>(ring ? (i % n + n) % n : i)]].p;
+        };
+        std::ptrdiff_t middle = 0;
+        for (std::ptrdiff_t i = 1; i <= n; ++i) {
+            if ((node(i) - beside.there).norm() < (node(middle) - beside.there).norm()) {
+                middle = i;
+            }
+        }
+        // A node that is there already, or a new one; none too close to an end.
+        const auto settle = [&](double d, double size) -> std::optional<double> {
+            for (const double m : marks) {
+                if (std::abs(m - d) < 0.3 * size) {
+                    return m;
+                }
+            }
+            for (const double e : {0.0, total}) {
+                if (std::abs(e - d) < 0.3 * size) {
+                    return e;
+                }
+            }
+            if (!clear(d, 0.5 * size, 0.3 * size)) {
+                return std::nullopt;
+            }
+            marks.push_back(d);
+            return d;
+        };
+        const auto [least, foot] = nearest(node(middle));
+        const double size = size_(node(middle));
+        const auto start = least < kSideBySide * size ? settle(foot, size) : std::nullopt;
+        if (!start) {
+            return;
+        }
+        for (const std::ptrdiff_t way : {1, -1}) {
+            Vec p_before = node(middle), q_before = where(*start);
+            for (std::ptrdiff_t k = 1; k < n || (!ring && k == n); ++k) {
+                const std::ptrdiff_t i = middle + way * k;
+                if (!ring && (i < 0 || i > n)) {
+                    break;
+                }
+                const Vec p = node(i);
+                const auto [gap, d] = nearest(p);
+                const double s = size_(p), reach = 0.5 * (p - p_before).norm();
+                if (gap > kSideBySide * s) {
+                    break;
+                }
+                const auto at = [&](double u) {
+                    return closed ? u - total * std::floor(u / total)
+                                  : std::clamp(u, 0.0, total);
+                };
+                const double out = (where(at(d + 0.1 * reach)) - where(at(d - 0.1 * reach)))
+                                               .dot(p - p_before) > 0.0
+                                       ? 1.0
+                                       : -1.0;
+                double near = -reach, far = reach;
+                for (int halving = 0; halving < 20; ++halving) {
+                    const double mid = 0.5 * (near + far);
+                    const Vec q = where(at(d + out * mid));
+                    const double here = (q_before - p).normalized().dot(q - p),
+                                 there = (p_before - q).normalized().dot(p - q);
+                    (here > there ? near : far) = mid;
+                }
+                const auto settled = settle(at(d + out * near), s);
+                if (!settled) {
+                    break;
+                }
+                p_before = p;
+                q_before = where(*settled);
+            }
+        }
+    }
     void chain(const geom::CadEdge& edge, double first, double last) {
         const auto& s = edge.samples;
         std::vector<double> at(s.size(), 0.0);
@@ -1395,19 +1630,23 @@ class Filler {
         std::vector<double> stops{0.0, total};
         const bool closed = edge.v0 == edge.v1;
         double from = first, to = total - last;
+        const auto nearest = [&](const Vec& p) {
+            double gap = kInf, d = 0.0;
+            for (std::size_t k = 1; k < s.size(); ++k) {
+                const Vec side = s[k] - s[k - 1];
+                const double u =
+                    std::clamp((p - s[k - 1]).dot(side) / side.squaredNorm(), 0.0, 1.0);
+                const double off = (p - s[k - 1] - u * side).norm();
+                if (off < gap) {
+                    gap = off;
+                    d = at[k - 1] + u * side.norm();
+                }
+            }
+            return std::pair(gap, d);
+        };
         for (const bool start : {true, false}) {
             for (const auto i : closed ? std::vector<std::uint32_t>{} : beside(edge, start)) {
-                double gap = kInf, d = 0.0;
-                for (std::size_t k = 1; k < s.size(); ++k) {
-                    const Vec side = s[k] - s[k - 1];
-                    const double u = std::clamp(
-                        (points_[i].p - s[k - 1]).dot(side) / side.squaredNorm(), 0.0, 1.0);
-                    const double off = (points_[i].p - s[k - 1] - u * side).norm();
-                    if (off < gap) {
-                        gap = off;
-                        d = at[k - 1] + u * side.norm();
-                    }
-                }
+                const auto [gap, d] = nearest(points_[i].p);
                 const double size = size_(points_[i].p);
                 double& end = start ? from : to;
                 if (gap > kMatched * size || (start ? to - d : d - from) < 0.5 * size) {
@@ -1421,6 +1660,38 @@ class Filler {
                 }
             }
         }
+        // Nodes beside those of an edge that comes close in the middle of this one. First the
+        // nodes that stay where they are, the ends of all such edges, and the closest spots.
+        std::vector<double> marks;
+        const double begin = closed ? 0.0 : from, end = closed ? total : to;
+        const auto clear = [&](double d, double ends, double others) {
+            return d - begin > ends && end - d > ends &&
+                   std::ranges::none_of(marks,
+                                        [&](double m) { return std::abs(m - d) < others; });
+        };
+        for (const auto& other : side_by_side_[edge.id]) {
+            for (const auto v : {topo_.edges[other.edge].v0, topo_.edges[other.edge].v1}) {
+                const auto [gap, d] = nearest(points_[v].p);
+                const double size = size_(points_[v].p);
+                if (gap < kSideBySide * size && clear(d, 0.5 * size, 0.3 * size)) {
+                    marks.push_back(d);
+                }
+            }
+        }
+        for (const auto& other : side_by_side_[edge.id]) {
+            const double d = nearest(other.here).second, size = size_(other.here);
+            if (clear(d, 0.5 * size, 0.5 * size)) {
+                marks.push_back(d);
+            }
+        }
+        for (const auto& other : side_by_side_[edge.id]) {
+            copy_nodes(chains_[other.edge], other, closed, total, where, nearest, clear,
+                       marks);
+        }
+        if (closed && !marks.empty()) {
+            from = 0.0;
+            to = total;
+        }
         if (from > 0.0 && to < total && std::abs(to - from) <= 0.02 * total &&
             total > 1.3 * size_(where(0.5 * total))) {
             stops.push_back(0.5 * (from + to));
@@ -1431,25 +1702,34 @@ class Filler {
             if (to < total) {
                 stops.push_back(to);
             }
+            std::sort(marks.begin(), marks.end());
+            stops.insert(stops.end(), marks.begin(), marks.end());
+            marks.insert(marks.begin(), from);
+            marks.push_back(to);
             // Nodes at equal steps of length over size.
             constexpr int kSteps = 256;
-            std::vector<double> sum(kSteps + 1, 0.0);
-            const double step = (to - from) / kSteps;
-            for (int i = 0; i < kSteps; ++i) {
-                sum[static_cast<std::size_t>(i) + 1] =
-                    sum[static_cast<std::size_t>(i)] +
-                    step / size_(where(from + (i + 0.5) * step));
-            }
-            const int parts =
-                std::max(closed ? 5 : 1, static_cast<int>(std::ceil(sum.back() - 0.3)));
-            for (int k = 1, i = 0; k < parts; ++k) {
-                const double want = sum.back() * k / parts;
-                while (sum[static_cast<std::size_t>(i) + 1] < want) {
-                    ++i;
+            for (std::size_t m = 1; m < marks.size(); ++m) {
+                std::vector<double> sum(kSteps + 1, 0.0);
+                const double start = marks[m - 1], step = (marks[m] - start) / kSteps;
+                for (int i = 0; i < kSteps; ++i) {
+                    sum[static_cast<std::size_t>(i) + 1] =
+                        sum[static_cast<std::size_t>(i)] +
+                        step / size_(where(start + (i + 0.5) * step));
                 }
-                const double lo = sum[static_cast<std::size_t>(i)];
-                const double hi = sum[static_cast<std::size_t>(i) + 1];
-                stops.push_back(from + step * (i + (want - lo) / (hi - lo)));
+                // Nodes copied from the other edge keep its steps.
+                const bool between = m > 1 && m + 1 < marks.size();
+                const int parts =
+                    std::max(closed && marks.size() == 2 ? 5 : 1,
+                             static_cast<int>(std::ceil(sum.back() - (between ? 0.6 : 0.3))));
+                for (int k = 1, i = 0; k < parts; ++k) {
+                    const double want = sum.back() * k / parts;
+                    while (sum[static_cast<std::size_t>(i) + 1] < want) {
+                        ++i;
+                    }
+                    const double lo = sum[static_cast<std::size_t>(i)];
+                    const double hi = sum[static_cast<std::size_t>(i) + 1];
+                    stops.push_back(start + step * (i + (want - lo) / (hi - lo)));
+                }
             }
         }
         std::sort(stops.begin(), stops.end());
@@ -3584,6 +3864,7 @@ class Filler {
     std::vector<LeftOutStep> left_out_;
     std::vector<std::vector<std::uint32_t>> touching_faces_; // of a face, at no angle
     std::vector<std::vector<std::uint32_t>> facing_; // edges of a touching face, for each edge
+    std::vector<std::vector<Beside>> side_by_side_;  // edges close to it in its middle
     std::vector<std::vector<std::uint32_t>> chains_; // the nodes along each edge
     std::vector<int> layer_;                         // the turn in which a face is laid
     std::vector<double> lift_;   // how far each edge may lie off a face beside it

@@ -713,3 +713,21 @@ TEST_CASE("conforming fill joins two edges a rounding error apart", "[conforming
     }
     CHECK(worst > 0.1);
 }
+
+// Two faces 0.001 mm apart that share no edge. The nodes of one lay in the balls of the
+// other's sides at every size, so the size fell to a hundredth all along the gap, and the
+// bore that close under a face got no mesh at all.
+TEST_CASE("conforming fill meshes faces that nearly touch", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const auto* const name =
+        GENERATE("bore_under_a_face", "bores_side_by_side", "bar_over_a_plate");
+    const double h = GENERATE(1.5e-3, 2e-3, 2.5e-3);
+    const Part part = load(name);
+    const auto mesh = fill(part, h);
+    CAPTURE(name, h, mesh.refused, mesh.rounds, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    CHECK(mesh.rounds <= 2);
+    CHECK(mesh.tets.size() < 8000); // up to 46000 when the size fell
+}

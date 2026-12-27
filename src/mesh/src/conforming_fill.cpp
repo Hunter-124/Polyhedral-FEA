@@ -81,7 +81,7 @@ constexpr double kLedgeSlender = 4.0; // a step is at least this many times as l
 constexpr double kTinyPatch = 0.2;    // or this small beside the highest step that is left out
 constexpr double kFacetBulge = 0.22;
 // Gap, in sizes, below which faces that run into each other share their layout.
-constexpr double kMatched = 0.6;
+constexpr double kMatched = 1.2;
 constexpr double kSameWay = 0.97;    // cosine between edges that leave a vertex the same way
 constexpr double kMatchedPack = 0.5; // least node spacing of what one takes over, in sizes
 // A facet across the seam of two faces: how far it may leave them, in its longest side.
@@ -1110,6 +1110,21 @@ class Filler {
                 layer_[f] = g < f ? std::max(layer_[f], layer_[g] + 1) : layer_[f];
             }
         }
+        // The rims of two such faces may run side by side where they end.
+        facing_.assign(topo_.edges.size(), {});
+        for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
+            for (const auto g : touching_faces_[f]) {
+                for (const auto e : held_edges(f)) {
+                    for (const auto o : held_edges(g)) {
+                        const auto &a = topo_.edges[e], &b = topo_.edges[o];
+                        if (o < e && a.v0 != b.v0 && a.v0 != b.v1 && a.v1 != b.v0 &&
+                            a.v1 != b.v1) {
+                            facing_[e].push_back(o);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ---- sizes known before the first layout ------------------------------
@@ -1248,6 +1263,23 @@ class Filler {
                 return {nodes.begin() + 1, nodes.end() - 1};
             }
         }
+        const Vec& at = points_[v].p;
+        for (const auto e : facing_[edge.id]) {
+            const auto& other = topo_.edges[e];
+            auto nodes = chains_[e];
+            if (nodes.size() < 3 || other.v0 == other.v1) {
+                continue;
+            }
+            const bool ahead =
+                (points_[other.v0].p - at).norm() < (points_[other.v1].p - at).norm();
+            if (!ahead) {
+                std::reverse(nodes.begin(), nodes.end());
+            }
+            if ((points_[nodes.front()].p - at).norm() < kMatched * size_(at) &&
+                way_from(other, ahead).dot(way) > kSameWay) {
+                return {nodes.begin() + 1, nodes.end() - 1};
+            }
+        }
         return {};
     }
     // Two edges leave this vertex less than about 65 degrees apart.
@@ -1305,8 +1337,10 @@ class Filler {
                 if (gap > kMatched * size || (start ? to - d : d - from) < 0.5 * size) {
                     break;
                 }
-                if (start ? d > end + 1e-3 * size : d < end - 1e-3 * size) {
-                    stops.push_back(end);
+                if (start ? d > end + 0.3 * size : d < end - 0.3 * size) {
+                    if (end > 0.0 && end < total) {
+                        stops.push_back(end);
+                    }
                     end = d;
                 }
             }
@@ -3402,8 +3436,9 @@ class Filler {
     std::vector<std::uint32_t> edge_cad_; // the CAD id of each edge; a divided one has several
     std::vector<std::uint32_t> absorbed_; // faces left out as steps
     std::vector<std::vector<std::uint32_t>> touching_faces_; // of a face, at no angle
-    std::vector<std::vector<std::uint32_t>> chains_;         // the nodes along each edge
-    std::vector<int> layer_;     // the turn in which a face is laid
+    std::vector<std::vector<std::uint32_t>> facing_; // edges of a touching face, for each edge
+    std::vector<std::vector<std::uint32_t>> chains_; // the nodes along each edge
+    std::vector<int> layer_;                         // the turn in which a face is laid
     std::vector<double> lift_;   // how far each edge may lie off a face beside it
     std::vector<double> skew_;   // area each face may gain or lose by that
     std::vector<double> spared_; // `skew_` and what the current mesh adds to it

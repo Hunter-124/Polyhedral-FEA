@@ -7,6 +7,7 @@
 #include "geom/cad_model.hpp"
 #include "geom/cad_topology.hpp"
 #include "geom/step.hpp"
+#include "mesh/cell_validity.hpp"
 #include "mesh/conforming_fill.hpp"
 #include "mesh/geogram_clip.hpp"
 #include "pipeline/scene.hpp"
@@ -667,4 +668,26 @@ TEST_CASE("conforming fill meshes a post that breaks through a wall", "[conformi
                                            mesh.nodes[f[1]], mesh.nodes[f[2]]));
     }
     CHECK(least < 0.03e-3);
+}
+
+// Two blocks side by side have their top edges 0.0003 mm apart, a rounding error. The wall
+// between them has a tail as thin as that, thirteen millimetres long, and the size fell all
+// along it.
+TEST_CASE("conforming fill joins two edges a rounding error apart", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const double h = GENERATE(1.5e-3, 2.5e-3, 4e-3);
+    const Part part = load("hair_thin_tail");
+    const auto mesh = fill(part, h);
+    CAPTURE(h, mesh.refused, mesh.rounds, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    CHECK(mesh.rounds <= 2);
+    double worst = 1.0;
+    for (const auto& t : mesh.tets) {
+        worst = std::min(worst, polymesh::mesh::validity::tet_shape_quality(
+                                    mesh.nodes[t[0]], mesh.nodes[t[1]], mesh.nodes[t[2]],
+                                    mesh.nodes[t[3]]));
+    }
+    CHECK(worst > 0.1);
 }

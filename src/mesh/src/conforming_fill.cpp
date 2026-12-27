@@ -80,7 +80,8 @@ constexpr double kLedge = 0.05;
 constexpr double kThinEnd = 0.01;
 constexpr double kAnAngle = 0.05;
 constexpr double kLedgeOnCurve = 0.2;
-constexpr double kLedgeSides = 5.0;   // least element side beside such a step, in its heights
+constexpr double kHair = 1e-3;      // what is thinner than this, in sizes, comes from rounding
+constexpr double kLedgeSides = 5.0; // least element side beside such a step, in its heights
 constexpr double kLedgeSlender = 4.0; // so many times longer is an outline than it is high
 constexpr double kLedgeLong = 25.0;   // and the step this many times: a shorter one is drawn
 constexpr double kTinyPatch = 0.2;    // or this small beside the highest step that is left out
@@ -578,7 +579,7 @@ class Filler {
     // two ends become one vertex; the corner moves by less than a thousandth of the size.
     void join_tiny_edges() {
         for (auto& edge : topo_.edges) {
-            if (edge.length < 1e-3 * h_ && edge.v0 < merged_.size() &&
+            if (edge.length < kHair * h_ && edge.v0 < merged_.size() &&
                 edge.v1 < merged_.size() && edge.v0 != edge.v1) {
                 const std::uint32_t a = root(edge.v0), b = root(edge.v1);
                 merged_[std::max(a, b)] = std::min(a, b);
@@ -669,6 +670,15 @@ class Filler {
             }
         }
         for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
+            bool cut = false;
+            while (cut_tail(f, faces_at)) {
+                cut = true;
+            }
+            if (cut) {
+                drop_if_gone(f);
+            }
+        }
+        for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
             fill_progress_poll(f, topo_.faces.size());
             const double width = ledge_width(f, faces_at);
             if (width > 0.0) {
@@ -676,6 +686,58 @@ class Filler {
             }
         }
         size_.ease_done();
+    }
+    // Two blocks that touch can have an edge on nearly the same line there, a rounding error
+    // apart. The face between them then has a tail as thin as that: its outline runs out along
+    // one edge and back along the other. The two become one edge as far as the shorter goes.
+    bool cut_tail(std::uint32_t f, std::vector<std::vector<std::uint32_t>>& faces_at) {
+        std::map<std::uint32_t, std::vector<std::uint32_t>> edges_at;
+        for (const auto e : held_edges(f)) {
+            for (const auto v : {root(topo_.edges[e].v0), root(topo_.edges[e].v1)}) {
+                edges_at[v].push_back(e);
+            }
+        }
+        const double thin = kHair * h_;
+        for (const auto& [v, edges] : edges_at) {
+            for (const auto a : edges) {
+                for (const auto b : edges) {
+                    const auto &shorter = topo_.edges[a], &longer = topo_.edges[b];
+                    if (a == b || shorter.length > longer.length ||
+                        shorter.length < 9.0 * thin || root(shorter.v0) == root(shorter.v1) ||
+                        root(longer.v0) == root(longer.v1)) {
+                        continue;
+                    }
+                    double width = 0.0;
+                    for (const Vec& p : shorter.samples) {
+                        width = std::max(width, nearest_on(b, p).distance);
+                        if (width > thin) {
+                            break;
+                        }
+                    }
+                    if (width > thin) {
+                        continue;
+                    }
+                    const bool from_start = root(longer.v0) == v;
+                    const std::uint32_t end =
+                        root(root(shorter.v0) == v ? shorter.v1 : shorter.v0);
+                    const std::uint32_t far = root(from_start ? longer.v1 : longer.v0);
+                    const OnEdge at = nearest_on(b, topo_.vertices[end].position);
+                    const double rest = from_start ? longer.length - at.along : at.along;
+                    std::uint32_t beside = b;
+                    if (end != far && rest <= 3.0 * thin) {
+                        merged_[std::max(end, far)] = std::min(end, far);
+                    } else if (end != far) {
+                        split(b, at.along, end, faces_at);
+                        beside = from_start
+                                     ? b
+                                     : static_cast<std::uint32_t>(topo_.edges.size() - 1);
+                    }
+                    replace(beside, a, f, width, faces_at);
+                    return true;
+                }
+            }
+        }
+        return false;
     }
     [[nodiscard]] std::vector<std::uint32_t> held_edges(std::uint32_t f) const {
         std::vector<std::uint32_t> edges;
@@ -893,6 +955,10 @@ class Filler {
                 replace(keep_a ? b.id : a.id, keep_a ? a.id : b.id, f, width, faces_at);
             }
         }
+        drop_if_gone(f);
+    }
+    // A face without an edge left is not a face of the mesh any more.
+    void drop_if_gone(std::uint32_t f) {
         auto& face = topo_.faces[f];
         face.edge_ids = held_edges(f);
         if (face.edge_ids.empty()) {
@@ -2258,6 +2324,10 @@ class Filler {
                 return !std::binary_search(other.begin(), other.end(), c);
             });
         }
+        // Across a corner between two edges of the same two faces, a facet has its nodes on
+        // both. It lies exactly in a flat face, and only near a curved one.
+        std::stable_partition(common.begin(), common.end(),
+                              [&](std::uint32_t c) { return !flats_[c].normal.isZero(); });
         for (const auto face : common) {
             if (lies_on(face, f)) {
                 return {face, false};

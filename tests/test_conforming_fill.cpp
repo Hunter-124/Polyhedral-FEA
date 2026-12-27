@@ -617,3 +617,29 @@ TEST_CASE("the finished mesh keeps the edges of a shallow ramp", "[conforming_fi
     REQUIRE(mesh.conforming);
     CHECK(mesh.mesh.elements.size() < 40000);
 }
+
+// The side walls of that channel end in tips of 7 degrees. Up to 5 % of an element was left
+// out there, so the first side of such an edge stayed undrawn, five millimetres long.
+TEST_CASE("conforming fill draws the thin ends of a shallow ramp", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const double h = GENERATE(5e-3, 6.374e-3);
+    const Part part = load("ramped_channel");
+    const auto mesh = fill(part, h);
+    CAPTURE(h, mesh.refused, mesh.rounds);
+    REQUIRE(mesh.ok);
+    const auto facets = skin(mesh);
+    double worst = 0.0;
+    for (const auto& edge : part.topo.edges) {
+        for (const Vec& p : edge.samples) {
+            double least = std::numeric_limits<double>::infinity();
+            for (const auto& f : facets) {
+                least = std::min(least, facet_distance(p, mesh.nodes[f[0]], mesh.nodes[f[1]],
+                                                       mesh.nodes[f[2]]));
+            }
+            worst = std::max(worst, least);
+        }
+    }
+    CHECK(worst < 0.01 * h);
+}

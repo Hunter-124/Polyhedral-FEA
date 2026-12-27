@@ -75,6 +75,10 @@ constexpr double kSideBulge = 0.16;
 // A step in the skin no higher than this is left out: in requested sizes, and on a curve in
 // the longest element side its bend allows.
 constexpr double kLedge = 0.05;
+// The same where a face ends between two edges that meet at an angle, and the sine from which
+// they do: about 3 degrees.
+constexpr double kThinEnd = 0.01;
+constexpr double kAnAngle = 0.05;
 constexpr double kLedgeOnCurve = 0.2;
 constexpr double kLedgeSides = 5.0;   // least element side beside such a step, in its heights
 constexpr double kLedgeSlender = 4.0; // a step is at least this many times as long as high
@@ -2362,9 +2366,31 @@ class Filler {
         }
         return normals.size() == 2 && normals[0].dot(normals[1]) > kSeam;
     }
+    // Whether two edges leave a common vertex at an angle, unlike a circle and its tangent.
+    [[nodiscard]] bool at_an_angle(std::uint32_t e, std::uint32_t o) const {
+        const auto way = [&](std::uint32_t edge, std::uint32_t v) -> Vec {
+            const auto& s = topo_.edges[edge].samples;
+            const std::size_t n = s.size() - 1;
+            if (n < 2) {
+                return (topo_.edges[edge].v0 == v ? s[1] - s[0] : s[0] - s[1]).normalized();
+            }
+            // Three samples take the bend of the edge into account.
+            return (topo_.edges[edge].v0 == v ? 4.0 * s[1] - s[2] - 3.0 * s[0]
+                                              : 4.0 * s[n - 1] - s[n - 2] - 3.0 * s[n])
+                .normalized();
+        };
+        const auto &a = topo_.edges[e], &b = topo_.edges[o];
+        for (const auto v : {a.v0, a.v1}) {
+            if ((b.v0 == v || b.v1 == v) && way(e, v).cross(way(o, v)).norm() > kAnAngle) {
+                return true;
+            }
+        }
+        return false;
+    }
     // Whether a segment runs beside a sliver of a face that is thinner than a step: where two
-    // edges of a face meet at a small angle, the face is as narrow for its length at any size,
-    // and no layout draws both. The skin goes on past it in the same direction.
+    // edges of a face run into each other, the face is as narrow for its length at any size,
+    // and no layout draws both. The skin goes on past it in the same direction. Where they
+    // meet at an angle, only the very end is left out.
     [[nodiscard]] bool tip(const Segment& s) {
         const Vec mid = 0.5 * (points_[s.a].p + points_[s.b].p);
         const double length = (points_[s.a].p - points_[s.b].p).norm();
@@ -2376,7 +2402,8 @@ class Filler {
                     other = at.distance < other.distance ? at : other;
                 }
             }
-            if (other.distance > std::min(kLedge * h_, kSideBulge * length)) {
+            const double most = at_an_angle(s.edge, other.edge) ? kThinEnd : kLedge;
+            if (other.distance > std::min(most * h_, kSideBulge * length)) {
                 continue;
             }
             const std::uint32_t here = beyond(s.edge, f, edge_faces_),

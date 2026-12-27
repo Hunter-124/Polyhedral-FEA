@@ -74,11 +74,15 @@ constexpr std::size_t kFewPlaces = 50; // and more than this
 constexpr double kSideBulge = 0.16;
 // A step in the skin no higher than this is left out: in requested sizes, and on a curve in
 // the longest element side its bend allows.
-constexpr double kLedge = 0.05;
-// The same where a face ends between two edges that meet at an angle, and the sine from which
-// they do: about 3 degrees.
-constexpr double kThinEnd = 0.01;
-constexpr double kAnAngle = 0.05;
+constexpr double kLedge = 0.01;
+// A higher step is drawn, up to this height. The nodes on its two edges lie opposite each
+// other, and the elements beside it are at most so many times as long as it is high there.
+constexpr double kHighLedge = 0.25;
+constexpr double kDrawnSides = 20.0;
+// Where the two edges of a face run into each other, it is left out as far as it is thinner
+// than this, and a step as far as it is lower than this.
+constexpr double kThinEnd = 0.0075;
+constexpr double kLowEnd = 0.005;
 constexpr double kLedgeOnCurve = 0.2;
 constexpr double kHair = 1e-3;      // what is thinner than this, in sizes, comes from rounding
 constexpr double kLedgeSides = 5.0; // least element side beside such a step, in its heights
@@ -481,6 +485,7 @@ class Filler {
             out.refused = "the part has no usable CAD topology";
             return out;
         }
+        n_cad_vertices_ = topo_.vertices.size();
         merged_.resize(topo_.vertices.size());
         std::iota(merged_.begin(), merged_.end(), 0U);
         edge_cad_.resize(topo_.edges.size());
@@ -493,6 +498,7 @@ class Filler {
         absorb_ledges();
         drop_merged_vertices();
         index_topology();
+        sample_cusps();
         find_touching_faces();
         first_sizes();
         size_.rebuild();
@@ -680,7 +686,7 @@ class Filler {
         }
         for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
             bool cut = false;
-            while (cut_tail(f, faces_at)) {
+            while (cut_tail(f, kHair * h_, faces_at)) {
                 cut = true;
             }
             if (cut) {
@@ -694,25 +700,129 @@ class Filler {
                 absorb(f, width, faces_at, flat_faces);
             }
         }
+        for (std::uint32_t f = 0; f < topo_.faces.size(); ++f) {
+            const double height = ledge_width(f, faces_at, true);
+            if (height > 0.0) {
+                draw_ledge(f, height, faces_at);
+            }
+        }
         size_.ease_done();
+    }
+    // Where two edges of a step run into each other, the step is as low as nothing. Up to
+    // where they are far enough apart they become one edge.
+    bool trim_tail(std::uint32_t f, std::vector<std::vector<std::uint32_t>>& faces_at) {
+        const auto edges = held_edges(f);
+        return std::ranges::any_of(edges, [&](std::uint32_t a) {
+            return std::ranges::any_of(edges, [&](std::uint32_t b) {
+                return a != b && trim_tail(f, a, b, faces_at);
+            });
+        });
+    }
+    bool trim_tail(std::uint32_t f, std::uint32_t a, std::uint32_t b,
+                   std::vector<std::vector<std::uint32_t>>& faces_at) {
+        const double thin = kLowEnd * h_;
+        const auto ends = [&](std::uint32_t e) {
+            return std::array{root(topo_.edges[e].v0), root(topo_.edges[e].v1)};
+        };
+        const auto of_a = ends(a), of_b = ends(b);
+        if (of_a[0] == of_a[1] || of_b[0] == of_b[1]) {
+            return false;
+        }
+        for (const std::size_t i : {0U, 1U}) {
+            const auto shared = std::ranges::find(of_b, of_a[i]);
+            if (shared == of_b.end()) {
+                continue;
+            }
+            const auto& edge = topo_.edges[a];
+            const auto n = edge.samples.size();
+            double length = 0.0;
+            Vec at = i == 0 ? edge.samples.front() : edge.samples.back();
+            for (std::size_t k = 1; k < n; ++k) {
+                const Vec& next = edge.samples[i == 0 ? k : n - 1 - k];
+                if (nearest_on(b, next).distance > thin) {
+                    break;
+                }
+                length += (next - at).norm();
+                at = next;
+            }
+            const OnEdge there = nearest_on(b, at);
+            const bool b_from_start = shared == of_b.begin();
+            const double b_length =
+                b_from_start ? there.along : topo_.edges[b].length - there.along;
+            if (length < 10.0 * thin || edge.length - length < 20.0 * thin ||
+                b_length < 10.0 * thin || topo_.edges[b].length - b_length < 20.0 * thin) {
+                continue;
+            }
+            const bool keep_a = further_out(at, there.point, b, f, faces_at) <= 0;
+            const auto v = static_cast<std::uint32_t>(topo_.vertices.size());
+            topo_.vertices.push_back({v, keep_a ? at : there.point});
+            merged_.push_back(v);
+            const auto cut = [&](std::uint32_t e, double along, bool from_start) {
+                split(e, along, v, faces_at);
+                return from_start ? e : static_cast<std::uint32_t>(topo_.edges.size() - 1);
+            };
+            const std::uint32_t tail_a =
+                cut(a, i == 0 ? length : topo_.edges[a].length - length, i == 0);
+            const std::uint32_t tail_b = cut(b, there.along, b_from_start);
+            replace(keep_a ? tail_b : tail_a, keep_a ? tail_a : tail_b, f, thin, faces_at);
+            return true;
+        }
+        return false;
+    }
+    // Makes the elements beside a step small enough to draw it.
+    void draw_ledge(std::uint32_t f, double height,
+                    std::vector<std::vector<std::uint32_t>>& faces_at) {
+        for (const auto e : held_edges(f)) {
+            auto& edge = topo_.edges[e];
+            edge = finely(edge);
+            const std::uint32_t v = root(edge.v0), w = root(edge.v1);
+            if (v != w && edge.length < kLowEnd * h_) { // the step is this low at its end
+                merged_[std::max(v, w)] = std::min(v, w);
+                edge.length = 0.0;
+            }
+        }
+        while (cut_tail(f, kLowEnd * h_, faces_at)) {
+        }
+        while (trim_tail(f, faces_at)) {
+        }
+        drawn_ledges_[f] = height;
+        const auto edges = held_edges(f);
+        for (const auto e : edges) {
+            const auto& s = topo_.edges[e].samples;
+            for (std::size_t i = 1; i < s.size(); ++i) {
+                const double length = (s[i] - s[i - 1]).norm();
+                for (double at = 0.0; at < length;) {
+                    const Vec p = s[i - 1] + at / length * (s[i] - s[i - 1]);
+                    double here = kInf;
+                    for (const auto o : edges) {
+                        here = o == e ? here : std::min(here, nearest_on(o, p).distance);
+                    }
+                    const double size =
+                        std::min(h_, kDrawnSides * std::max(here, kLedge * h_));
+                    size_.add(p, size);
+                    at += 0.5 * size;
+                }
+            }
+        }
+        size_.rebuild();
     }
     // Two blocks that touch can have an edge on nearly the same line there, a rounding error
     // apart. The face between them then has a tail as thin as that: its outline runs out along
     // one edge and back along the other. The two become one edge as far as the shorter goes.
-    bool cut_tail(std::uint32_t f, std::vector<std::vector<std::uint32_t>>& faces_at) {
+    bool cut_tail(std::uint32_t f, double thin,
+                  std::vector<std::vector<std::uint32_t>>& faces_at) {
         std::map<std::uint32_t, std::vector<std::uint32_t>> edges_at;
         for (const auto e : held_edges(f)) {
             for (const auto v : {root(topo_.edges[e].v0), root(topo_.edges[e].v1)}) {
                 edges_at[v].push_back(e);
             }
         }
-        const double thin = kHair * h_;
         for (const auto& [v, edges] : edges_at) {
             for (const auto a : edges) {
                 for (const auto b : edges) {
                     const auto &shorter = topo_.edges[a], &longer = topo_.edges[b];
                     if (a == b || shorter.length > longer.length ||
-                        shorter.length < 9.0 * thin || root(shorter.v0) == root(shorter.v1) ||
+                        root(shorter.v0) == root(shorter.v1) ||
                         root(longer.v0) == root(longer.v1)) {
                         continue;
                     }
@@ -723,7 +833,7 @@ class Filler {
                             break;
                         }
                     }
-                    if (width > thin) {
+                    if (width > thin || shorter.length < 9.0 * width) {
                         continue;
                     }
                     const bool from_start = root(longer.v0) == v;
@@ -812,10 +922,39 @@ class Filler {
         const double out = side ? side->normal.dot(to - from) : 0.0;
         return std::abs(out) <= 0.2 * (to - from).norm() ? 0 : out > 0.0 ? 1 : -1;
     }
-    // The width of face `f` when it is a step to leave out, else 0.
-    [[nodiscard]] double
-    ledge_width(std::uint32_t f,
-                const std::vector<std::vector<std::uint32_t>>& faces_at) const {
+    // Whether a corner of the part would go further than the highest step that is left out.
+    // Where steps on two sides of a block meet, it goes along the diagonal.
+    [[nodiscard]] bool moves_a_corner(std::uint32_t f, double width) const {
+        const auto edges = held_edges(f);
+        std::map<std::uint32_t, Vec> to; // where the corners of the step go
+        for (const auto e : edges) {
+            for (const auto corner : {topo_.edges[e].v0, topo_.edges[e].v1}) {
+                OnEdge other;
+                for (const auto o : edges) {
+                    if (root(topo_.edges[o].v0) != root(corner) &&
+                        root(topo_.edges[o].v1) != root(corner)) {
+                        const OnEdge at = nearest_on(o, topo_.vertices[corner].position);
+                        other = at.distance < other.distance ? at : other;
+                    }
+                }
+                if (other.distance <= 1.5 * width) {
+                    to.try_emplace(root(corner), other.point);
+                }
+            }
+        }
+        for (std::uint32_t v = 0; v < merged_.size() && !to.empty(); ++v) {
+            const auto it = to.find(root(v));
+            if (it != to.end() &&
+                (topo_.vertices[v].position - it->second).norm() > 1.001 * kLedge * h_) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // The width of face `f` when it is a step to leave out, or one to draw, else 0.
+    [[nodiscard]] double ledge_width(std::uint32_t f,
+                                     const std::vector<std::vector<std::uint32_t>>& faces_at,
+                                     bool draw = false) const {
         const auto edges = held_edges(f);
         if (edges.size() < 2) {
             return 0.0;
@@ -824,7 +963,7 @@ class Filler {
         for (const auto e : edges) {
             around += topo_.edges[e].length;
         }
-        if (2.0 * topo_.faces[f].area > kLedge * h_ * around) {
+        if (2.0 * topo_.faces[f].area > (draw ? kHighLedge : kLedge) * h_ * around) {
             return 0.0; // too wide on average, which settles nearly every face
         }
         struct Across {
@@ -846,7 +985,7 @@ class Filler {
                         other = at.distance < other.distance ? at : other;
                     }
                 }
-                const double limit = ledge_limit(topo_.edges[e], i);
+                const double limit = draw ? kHighLedge * h_ : ledge_limit(topo_.edges[e], i);
                 if (other.distance > limit) {
                     return 0.0;
                 }
@@ -856,6 +995,9 @@ class Filler {
                     looks.push_back({e, s[i], other});
                 }
             }
+        }
+        if (!draw && moves_a_corner(f, width)) {
+            return 0.0;
         }
         // A step is left out for its length: elements as small as it is high would run all
         // along it. A short one costs few, such as the rim of a post that breaks through a
@@ -1096,9 +1238,48 @@ class Filler {
                 }
             }
         }
+        next_faces_.resize(topo_.faces.size());
+        for (const auto& edge : topo_.edges) {
+            const auto& faces = edge_faces_[edge.id];
+            for (const auto f : faces) {
+                for (const auto g : faces) {
+                    if (g != f && held(edge)) {
+                        next_faces_[f].push_back(g);
+                    }
+                }
+            }
+        }
+        for (auto& faces : next_faces_) {
+            std::ranges::sort(faces);
+        }
         for (auto& faces : vertex_faces_) {
             std::sort(faces.begin(), faces.end());
             faces.erase(std::unique(faces.begin(), faces.end()), faces.end());
+        }
+    }
+    // Where two edges of a face leave a corner the same way, the face is thin far along them.
+    // Nodes that lie opposite each other there need more samples than the edges come with.
+    void sample_cusps() {
+        std::vector<char> thin(topo_.edges.size(), 0);
+        for (std::uint32_t v = 0; v < vertex_edges_.size(); ++v) {
+            const auto way = [&](std::uint32_t e) {
+                return way_from(topo_.edges[e], topo_.edges[e].v0 == v);
+            };
+            for (const auto e : vertex_edges_[v]) {
+                for (const auto o : vertex_edges_[v]) {
+                    if (o < e && way(e).dot(way(o)) > 0.9 &&
+                        std::ranges::any_of(edge_faces_[e], [&](std::uint32_t f) {
+                            return std::ranges::binary_search(edge_faces_[o], f);
+                        })) {
+                        thin[e] = thin[o] = 1;
+                    }
+                }
+            }
+        }
+        for (std::uint32_t e = 0; e < thin.size(); ++e) {
+            if (thin[e] != 0) {
+                topo_.edges[e] = finely(topo_.edges[e]);
+            }
         }
     }
     // Every real edge is a chain of element sides. The seam of a closed surface is not one.
@@ -1230,13 +1411,28 @@ class Filler {
             }
         }
         side_by_side_.assign(topo_.edges.size(), {});
+        const auto pair_up = [&](std::uint32_t e, std::uint32_t o) {
+            if (const auto spots = side_by_side(e, o)) {
+                side_by_side_[e].push_back({o, (*spots)[0], (*spots)[1]});
+                side_by_side_[o].push_back({e, (*spots)[1], (*spots)[0]});
+            }
+        };
+        for (const auto& [f, height] : drawn_ledges_) {
+            const auto edges = held_edges(f);
+            for (const auto e : edges) {
+                for (const auto o : edges) {
+                    if (o < e && std::min(topo_.edges[e].length, topo_.edges[o].length) >
+                                     kLedgeSlender * height) {
+                        pair_up(e, o);
+                    }
+                }
+            }
+        }
         for (const auto& [f, g] : close) {
             for (const auto e : held_edges(f)) {
                 for (const auto o : held_edges(g)) {
-                    const auto spots = e != o ? side_by_side(e, o) : std::nullopt;
-                    if (spots) {
-                        side_by_side_[e].push_back({o, (*spots)[0], (*spots)[1]});
-                        side_by_side_[o].push_back({e, (*spots)[1], (*spots)[0]});
+                    if (e != o) {
+                        pair_up(e, o);
                     }
                 }
             }
@@ -1485,8 +1681,8 @@ class Filler {
         return (start ? s[1] - s[0] : s[s.size() - 2] - s.back()).normalized();
     }
     // The nodes of an edge laid before that leaves this end of `edge` the same way, outward
-    // from there. The gap between two such edges is a sliver of any element, so this one takes
-    // nodes beside them. Two edges of one face have no gap between them but that face.
+    // from there. What lies between two such edges is a sliver of any element, so this one
+    // takes nodes beside them.
     [[nodiscard]] std::vector<std::uint32_t> beside(const geom::CadEdge& edge,
                                                     bool start) const {
         const std::uint32_t v = start ? edge.v0 : edge.v1;
@@ -1494,10 +1690,7 @@ class Filler {
         for (const auto e : vertex_edges_[v]) {
             const auto& other = topo_.edges[e];
             auto nodes = e < edge.id ? chains_[e] : std::vector<std::uint32_t>{};
-            if (nodes.size() < 3 || other.v0 == other.v1 ||
-                std::ranges::any_of(edge_faces_[e], [&](std::uint32_t f) {
-                    return std::ranges::count(edge_faces_[edge.id], f) > 0;
-                })) {
+            if (nodes.size() < 3 || other.v0 == other.v1) {
                 continue;
             }
             if (way_from(other, other.v0 == v).dot(way) > kSameWay) {
@@ -1633,6 +1826,34 @@ class Filler {
                 q_before = where(*settled);
             }
         }
+    }
+    // The samples of an edge with more between them. Along the sides between the few there are
+    // of a circle, a spot can be half a degree off.
+    [[nodiscard]] geom::CadEdge finely(const geom::CadEdge& edge) const {
+        constexpr int kParts = 16;
+        geom::CadEdge fine = edge;
+        const bool bends = edge.kappa_samples.size() == edge.samples.size();
+        fine.samples.resize(1);
+        fine.kappa_samples.resize(bends ? 1 : 0);
+        for (std::size_t i = 1; i < edge.samples.size(); ++i) {
+            const Vec &a = edge.samples[i - 1], &b = edge.samples[i];
+            for (int k = 1; k <= kParts; ++k) {
+                const Vec p = a + k * (b - a) / kParts;
+                const auto q = k < kParts
+                                   ? geom::project_point_on_edge(cad_, edge_cad_[edge.id], p)
+                                   : std::nullopt;
+                fine.samples.push_back(q ? q->point : p);
+                if (bends) {
+                    fine.kappa_samples.push_back(
+                        edge.kappa_samples[2 * k < kParts ? i - 1 : i]);
+                }
+            }
+        }
+        fine.length = 0.0;
+        for (std::size_t i = 1; i < fine.samples.size(); ++i) {
+            fine.length += (fine.samples[i] - fine.samples[i - 1]).norm();
+        }
+        return fine;
     }
     void chain(const geom::CadEdge& edge, double first, double last) {
         const auto& s = edge.samples;
@@ -1791,6 +2012,57 @@ class Filler {
         size_.add(p, size);
         return true;
     }
+    // A segment is an element side when some ball through its two ends has no other node
+    // inside. The centre of such a ball lies in the plane halfway between them, and every
+    // other node rules out one side of a line there.
+    [[nodiscard]] bool has_empty_ball(const BoxTree& tree, const Segment& s, const Vec& mid,
+                                      double r) const {
+        const Vec along = (points_[s.b].p - points_[s.a].p) / (2.0 * r);
+        const Vec u = along.unitOrthogonal(), v = along.cross(u);
+        struct Line {
+            Eigen::Vector2d way; // the centre x keeps way . x <= most
+            double most;
+        };
+        std::vector<Line> lines;
+        tree.walk(
+            [&](const Eigen::AlignedBox3d& box) {
+                return box.exteriorDistance(mid) < 2.5 * r;
+            },
+            [&](std::uint32_t i) {
+                const Vec d = points_[i].p - mid;
+                if (i == s.a || i == s.b || d.norm() >= 2.5 * r) {
+                    return;
+                }
+                const Eigen::Vector2d way(d.dot(u), d.dot(v));
+                const double most = 0.5 * (d.squaredNorm() - 0.98 * r * r);
+                lines.push_back({way / r, most / (r * r)});
+            });
+        const auto holds = [&](const Eigen::Vector2d& x) {
+            return x.norm() <= 1.0 && std::ranges::all_of(lines, [&](const Line& l) {
+                       return l.way.dot(x) <= l.most + 1e-9;
+                   });
+        };
+        // The nearest possible centre lies on one of the lines or where two of them meet.
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const Line& a = lines[i];
+            if (a.way.squaredNorm() < 1e-12) {
+                continue;
+            }
+            if (a.most < 0.0 && holds(a.way * a.most / a.way.squaredNorm())) {
+                return true;
+            }
+            for (std::size_t j = 0; j < i; ++j) {
+                const Line& b = lines[j];
+                const double cross = a.way.x() * b.way.y() - a.way.y() * b.way.x();
+                if (std::abs(cross) > 1e-9 &&
+                    holds({(a.most * b.way.y() - b.most * a.way.y()) / cross,
+                           (a.way.x() * b.most - b.way.x() * a.most) / cross})) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     // A segment is certain to be an element side when no other node is inside its ball.
     void check_edges(std::string& open) {
         BoxTree tree;
@@ -1808,7 +2080,7 @@ class Filler {
                     hit = hit ||
                           (i != s.a && i != s.b && (points_[i].p - mid).norm() < 0.99 * r);
                 });
-            if (hit && lower(mid, 2.0 * r)) {
+            if (hit && !has_empty_ball(tree, s, mid, r) && lower(mid, 2.0 * r)) {
                 open = place("two edges close together", mid);
             }
         }
@@ -2645,7 +2917,7 @@ class Filler {
         const Vec &a = points_[f[0]].p, &b = points_[f[1]].p, &c = points_[f[2]].p;
         const double longest = std::max({(a - b).norm(), (b - c).norm(), (c - a).norm()});
         if (longest >
-            2.5 * std::max({points_[f[0]].size, points_[f[1]].size, points_[f[2]].size})) {
+            5.0 * std::max({points_[f[0]].size, points_[f[1]].size, points_[f[2]].size})) {
             return kNone;
         }
         std::array<std::span<const std::uint32_t>, 3> on;
@@ -2657,7 +2929,9 @@ class Filler {
         }
         const auto beside = [&](std::size_t i, std::size_t j) {
             return std::any_of(on[i].begin(), on[i].end(), [&](std::uint32_t g) {
-                return std::binary_search(on[j].begin(), on[j].end(), g);
+                return std::any_of(on[j].begin(), on[j].end(), [&](std::uint32_t o) {
+                    return g == o || std::ranges::binary_search(next_faces_[g], o);
+                });
             });
         };
         if (static_cast<int>(beside(0, 1)) + static_cast<int>(beside(1, 2)) +
@@ -2671,7 +2945,12 @@ class Filler {
         }
         std::sort(faces.begin(), faces.end());
         faces.erase(std::unique(faces.begin(), faces.end()), faces.end());
-        const double reach = kBridge * longest;
+        double reach = kBridge * longest;
+        for (const auto g : faces) { // a facet across a step would hide it
+            if (const auto it = drawn_ledges_.find(g); it != drawn_ledges_.end()) {
+                reach = std::min(reach, 0.25 * it->second);
+            }
+        }
         // The face at `p`, with a normal unless `p` is only near an edge.
         const auto skin = [&](const Vec& p) {
             std::pair<std::uint32_t, Vec> best{kNone, Vec::Zero()};
@@ -2773,31 +3052,9 @@ class Filler {
         }
         return normals.size() == 2 && normals[0].dot(normals[1]) > kSeam;
     }
-    // Whether two edges leave a common vertex at an angle, unlike a circle and its tangent.
-    [[nodiscard]] bool at_an_angle(std::uint32_t e, std::uint32_t o) const {
-        const auto way = [&](std::uint32_t edge, std::uint32_t v) -> Vec {
-            const auto& s = topo_.edges[edge].samples;
-            const std::size_t n = s.size() - 1;
-            if (n < 2) {
-                return (topo_.edges[edge].v0 == v ? s[1] - s[0] : s[0] - s[1]).normalized();
-            }
-            // Three samples take the bend of the edge into account.
-            return (topo_.edges[edge].v0 == v ? 4.0 * s[1] - s[2] - 3.0 * s[0]
-                                              : 4.0 * s[n - 1] - s[n - 2] - 3.0 * s[n])
-                .normalized();
-        };
-        const auto &a = topo_.edges[e], &b = topo_.edges[o];
-        for (const auto v : {a.v0, a.v1}) {
-            if ((b.v0 == v || b.v1 == v) && way(e, v).cross(way(o, v)).norm() > kAnAngle) {
-                return true;
-            }
-        }
-        return false;
-    }
     // Whether a segment runs beside a sliver of a face that is thinner than a step: where two
     // edges of a face run into each other, the face is as narrow for its length at any size,
-    // and no layout draws both. The skin goes on past it in the same direction. Where they
-    // meet at an angle, only the very end is left out.
+    // and no layout draws both. The skin goes on past it in the same direction.
     [[nodiscard]] bool tip(const Segment& s) {
         const Vec mid = 0.5 * (points_[s.a].p + points_[s.b].p);
         const double length = (points_[s.a].p - points_[s.b].p).norm();
@@ -2809,8 +3066,7 @@ class Filler {
                     other = at.distance < other.distance ? at : other;
                 }
             }
-            const double most = at_an_angle(s.edge, other.edge) ? kThinEnd : kLedge;
-            if (other.distance > std::min(most * h_, kSideBulge * length)) {
+            if (other.distance > std::min(kThinEnd * h_, kSideBulge * length)) {
                 continue;
             }
             const std::uint32_t here = beyond(s.edge, f, edge_faces_),
@@ -3470,14 +3726,27 @@ class Filler {
         }
         return n > 1;
     }
-    // The outside facets around a node are still on a face of the part.
+    // The outside facets around a node are still on a face of the part, and no side of them
+    // bulges more than one as long as an element. In a wall as thin as nothing every cell is
+    // flat, and the nodes of a bore under it would slide away from there until the facets cut
+    // through the bore.
     [[nodiscard]] bool skin_holds(std::uint32_t n) {
+        const auto stretched = [&](std::uint32_t m) {
+            const double size = std::max(points_[n].size, points_[m].size);
+            if (m == n || (points_[m].p - points_[n].p).norm() <= size) {
+                return false;
+            }
+            const auto q = geom::foot_on_face(cad_, points_[n].id,
+                                              0.5 * (points_[n].p + points_[m].p), false);
+            return q && q->distance > kSideBulge * size;
+        };
         for (const auto j : star_[n]) {
             const Tet& t = tets_[j];
             for (std::size_t k = 0; k < 4; ++k) {
                 const std::array<std::uint32_t, 3> f{t[(k + 1) % 4], t[(k + 2) % 4],
                                                      t[(k + 3) % 4]};
-                if (t[k] != n && !shared(f[0], f[1], f[2]) && face_under(f) == kNone) {
+                if (t[k] != n && !shared(f[0], f[1], f[2]) &&
+                    (face_under(f) == kNone || std::ranges::any_of(f, stretched))) {
                     return false;
                 }
             }
@@ -3702,13 +3971,18 @@ class Filler {
                 if (to[n] == kNone) {
                     to[n] = static_cast<std::uint32_t>(out.nodes.size());
                     out.nodes.push_back(points_[n].p);
+                    auto kind = points_[n].kind;
                     std::uint32_t id = points_[n].id;
-                    if (points_[n].kind == BoundarySupportKind::kCadVertex) {
+                    if (kind == BoundarySupportKind::kCadVertex &&
+                        vertex_id_[id] >= n_cad_vertices_) {
+                        kind = BoundarySupportKind::kCadEdge; // where two edges part
+                        id = edge_cad_[vertex_edges_[id].front()];
+                    } else if (kind == BoundarySupportKind::kCadVertex) {
                         id = vertex_id_[id];
-                    } else if (points_[n].kind == BoundarySupportKind::kCadEdge) {
+                    } else if (kind == BoundarySupportKind::kCadEdge) {
                         id = edge_cad_[id];
                     }
-                    out.owners.push_back({points_[n].kind, id});
+                    out.owners.push_back({kind, id});
                 }
                 n = to[n];
             }
@@ -3880,6 +4154,7 @@ class Filler {
 
     const geom::CadModel& cad_;
     geom::CadTopology topo_;
+    std::size_t n_cad_vertices_ = 0; // the vertices after these are where edges were divided
     std::vector<std::uint32_t> vertex_id_; // the CAD id of each vertex that is left
     std::vector<std::uint32_t> merged_;    // where each CAD vertex went, itself when it stayed
     std::vector<std::uint32_t> edge_cad_; // the CAD id of each edge; a divided one has several
@@ -3887,6 +4162,9 @@ class Filler {
     std::vector<std::vector<std::uint32_t>> touching_faces_; // of a face, at no angle
     std::unordered_set<std::uint64_t> apart_; // the pairs of these without a common edge
     std::vector<std::vector<std::uint32_t>> facing_; // edges of a touching face, for each edge
+    std::vector<std::vector<std::uint32_t>>
+        next_faces_;                                 // the faces that share an edge with it
+    std::map<std::uint32_t, double> drawn_ledges_;   // the height of each step that is drawn
     std::vector<std::vector<Beside>> side_by_side_;  // edges close to it in its middle
     std::vector<std::vector<std::uint32_t>> chains_; // the nodes along each edge
     std::vector<int> layer_;                         // the turn in which a face is laid

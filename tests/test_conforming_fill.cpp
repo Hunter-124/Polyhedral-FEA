@@ -94,6 +94,23 @@ double facet_distance(const Vec& p, const Vec& a, const Vec& b, const Vec& c) {
         {segment_distance(p, a, b), segment_distance(p, b, c), segment_distance(p, c, a)});
 }
 
+// How far the edges of the part are from the skin of the mesh.
+double farthest_edge(const Part& part, const ConformingFillOutput& mesh) {
+    const auto facets = skin(mesh);
+    double worst = 0.0;
+    for (const auto& edge : part.topo.edges) {
+        for (const Vec& p : edge.samples) {
+            double least = std::numeric_limits<double>::infinity();
+            for (const auto& f : facets) {
+                least = std::min(least, facet_distance(p, mesh.nodes[f[0]], mesh.nodes[f[1]],
+                                                       mesh.nodes[f[2]]));
+            }
+            worst = std::max(worst, least);
+        }
+    }
+    return worst;
+}
+
 struct Case {
     const char* part;
     double h_mm;
@@ -473,8 +490,8 @@ TEST_CASE("conforming fill leaves out a step far lower than an element", "[confo
         double height_mm;
     };
     const auto [c, faces, height_mm] =
-        GENERATE(Step{{"ledge_block", 4.0, 8024.036, 0.005}, 1, 0.03},
-                 Step{{"ledge_block", 2.0, 8024.036, 0.005}, 1, 0.03},
+        GENERATE(Step{{"ledge_block", 6.0, 8024.036, 0.005}, 1, 0.03},
+                 Step{{"ledge_block", 4.5, 8024.036, 0.005}, 1, 0.03},
                  Step{{"ledge_shaft", 4.0, 4036.3465, 0.04}, 1, 0.03},
                  // A round groove that ends ten microns below the top, beside a sharp edge.
                  Step{{"u_groove", 3.0, 3612.8453, 0.01}, 2, 0.01});
@@ -521,6 +538,90 @@ TEST_CASE("conforming fill keeps a step below the size it reports for it",
     const auto fine = fill(part, 0.98 * drawn_below);
     REQUIRE(fine.ok);
     CHECK(fine.left_out.empty());
+}
+
+// Steps of 1 to 5 % of an element. They were left out, and the skin was as far from the part.
+TEST_CASE("conforming fill draws a low step", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    // A pad 0.04 mm high, a step of 0.08 mm all around a rounded outline, and one of 0.04 mm
+    // that narrows to nothing where the outline turns.
+    const auto* const name = GENERATE("low_pad", "low_rounded_step", "step_that_narrows");
+    const double h = GENERATE(2e-3, 2.5e-3, 3e-3);
+    const Part part = load(name);
+    const auto mesh = fill(part, h);
+    CAPTURE(name, h, mesh.refused, mesh.rounds, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    CHECK(mesh.left_out.empty());
+    CHECK(mesh.rounds <= 2);
+    CHECK(mesh.tets.size() < 15000);
+    if (std::string(name) == "low_pad") { // the others have round edges, which facets cut
+        CHECK(farthest_edge(part, mesh) < 1e-3 * h);
+    }
+    // Every edge that is not tiny has nodes of its own.
+    std::set<std::uint32_t> drawn;
+    for (const auto& owner : mesh.owners) {
+        if (owner.kind == polymesh::mesh::BoundarySupportKind::kCadEdge) {
+            drawn.insert(owner.id);
+        }
+    }
+    for (const auto& edge : part.topo.edges) {
+        CAPTURE(edge.id, edge.length);
+        CHECK((edge.length < 2.0 * h || drawn.contains(edge.id)));
+    }
+}
+
+// The two halves of a block are 0.03 mm out of line on all four sides. Left out, the step
+// moves the corners along the diagonal, by 0.042 mm.
+TEST_CASE("conforming fill leaves out no step that moves a corner too far",
+          "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const double h = GENERATE(3.2e-3, 4e-3);
+    const Part part = load("ledge_block");
+    const auto mesh = fill(part, h);
+    CAPTURE(h, mesh.refused, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    CHECK(mesh.left_out.empty());
+    CHECK(farthest_edge(part, mesh) < 1e-3 * h);
+}
+
+// A bore 0.001 mm under a face. Every cell in that wall is flat, and the nodes of the bore
+// slid away from it, until sides almost three elements long cut through the bore.
+TEST_CASE("conforming fill keeps nodes in a wall as thin as nothing", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const double h = 1e-3;
+    const auto mesh = fill(load("bore_under_a_face"), h);
+    CAPTURE(mesh.refused, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    double longest = 0.0;
+    for (const auto& f : skin(mesh)) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            longest =
+                std::max(longest, (mesh.nodes[f[k]] - mesh.nodes[f[(k + 1) % 3]]).norm());
+        }
+    }
+    CHECK(longest < 2.4 * h); // 2.8 before
+}
+
+// A counterbore 0.15 mm deep that breaks 0.005 mm through the side of its plate. Its rim
+// leaves the side almost in the same direction, and the size fell there to a twentieth.
+TEST_CASE("conforming fill meshes a counterbore that breaks through a side",
+          "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const double h = GENERATE(1.5e-3, 2e-3, 2.5e-3, 3e-3, 4e-3);
+    const auto mesh = fill(load("counterbore_through_side"), h);
+    CAPTURE(h, mesh.refused, mesh.rounds, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    CHECK(mesh.left_out.empty());
+    CHECK(mesh.rounds <= 2);        // 6 to 11 before
+    CHECK(mesh.tets.size() < 3000); // 3600 to 4600 before
 }
 
 // The rim of a thin plate is as narrow as such a step, but the skin turns back behind it.
@@ -652,19 +753,7 @@ TEST_CASE("conforming fill draws the thin ends of a shallow ramp", "[conforming_
     const auto mesh = fill(part, h);
     CAPTURE(h, mesh.refused, mesh.rounds);
     REQUIRE(mesh.ok);
-    const auto facets = skin(mesh);
-    double worst = 0.0;
-    for (const auto& edge : part.topo.edges) {
-        for (const Vec& p : edge.samples) {
-            double least = std::numeric_limits<double>::infinity();
-            for (const auto& f : facets) {
-                least = std::min(least, facet_distance(p, mesh.nodes[f[0]], mesh.nodes[f[1]],
-                                                       mesh.nodes[f[2]]));
-            }
-            worst = std::max(worst, least);
-        }
-    }
-    CHECK(worst < 0.01 * h);
+    CHECK(farthest_edge(part, mesh) < 0.01 * h);
 }
 
 // A post in a rounded shell breaks a tenth of a millimetre through the wall, inside and

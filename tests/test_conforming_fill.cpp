@@ -643,3 +643,28 @@ TEST_CASE("conforming fill draws the thin ends of a shallow ramp", "[conforming_
     }
     CHECK(worst < 0.01 * h);
 }
+
+// A post in a rounded shell breaks a tenth of a millimetre through the wall, inside and
+// outside. Its rim runs just in front of the inner wall at 15 degrees, and outside it leaves a
+// ledge 1.5 mm long and 0.1 mm high. Half of that ledge was left out and the other half
+// stayed, and the size fell to a hundredth of the asked one around both places without an end.
+TEST_CASE("conforming fill meshes a post that breaks through a wall", "[conforming_fill]") {
+    if (!polymesh::geom::occ_enabled() || !polymesh::mesh::geogram_available()) {
+        SKIP("needs OpenCASCADE and Geogram");
+    }
+    const double h = GENERATE(1.6e-3, 1.9e-3, 2.24e-3, 2.7e-3, 3.2e-3);
+    const Part part = load("post_through_wall");
+    const auto mesh = fill(part, h);
+    CAPTURE(h, mesh.refused, mesh.rounds, mesh.tets.size());
+    REQUIRE(mesh.ok);
+    CHECK(mesh.rounds <= 5);
+    // The tip of the ledge is there.
+    const auto facets = skin(mesh);
+    double least = std::numeric_limits<double>::infinity();
+    for (const auto& f : facets) {
+        least =
+            std::min(least, facet_distance(Vec(15e-3, -3.3496e-3, 3.8e-3), mesh.nodes[f[0]],
+                                           mesh.nodes[f[1]], mesh.nodes[f[2]]));
+    }
+    CHECK(least < 0.03e-3);
+}

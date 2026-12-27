@@ -81,11 +81,14 @@ constexpr double kThinEnd = 0.01;
 constexpr double kAnAngle = 0.05;
 constexpr double kLedgeOnCurve = 0.2;
 constexpr double kLedgeSides = 5.0;   // least element side beside such a step, in its heights
-constexpr double kLedgeSlender = 4.0; // a step is at least this many times as long as high
+constexpr double kLedgeSlender = 4.0; // so many times longer is an outline than it is high
+constexpr double kLedgeLong = 25.0;   // and the step this many times: a shorter one is drawn
 constexpr double kTinyPatch = 0.2;    // or this small beside the highest step that is left out
 constexpr double kFacetBulge = 0.22;
 // Gap, in sizes, below which faces that run into each other share their layout.
 constexpr double kMatched = 1.2;
+constexpr double kNarrow = 0.86;     // cosine of the angle, 30 degrees, below which they do
+constexpr double kBesideRim = 0.9;   // `kEncroach` for the nodes one takes over
 constexpr double kSameWay = 0.97;    // cosine between edges that leave a vertex the same way
 constexpr double kMatchedPack = 0.5; // least node spacing of what one takes over, in sizes
 // A facet across the seam of two faces: how far it may leave them, in its longest side.
@@ -783,9 +786,11 @@ class Filler {
                 }
             }
         }
-        if (longest < kLedgeSlender * width && !tiny) {
-            return 0.0; // as wide as it is long: a wall of its own, such as the side of a
-                        // letter
+        // A step is left out for its length: elements as small as it is high would run all
+        // along it. A short one costs few, such as the rim of a post that breaks through a
+        // wall, or it is a wall of its own, such as the side of a letter.
+        if (longest < kLedgeLong * width && !tiny) {
+            return 0.0;
         }
         // A step that goes on in the direction of one side only moves the sharp edge at its
         // other side a little.
@@ -1079,10 +1084,11 @@ class Filler {
         return static_cast<std::size_t>(std::min(nodes, 1e15));
     }
 
-    // Faces that run into each other at no angle: a round bar that lies on a wall, a lip that
-    // thins to nothing. Near their common edge the gap is a sliver of any element, so the
-    // nodes of one would lie in the balls of the other's facets at every size. Such faces take
-    // over each other's nodes there. Those of a lower number are laid first.
+    // Faces that run into each other at no angle or a small one: a round bar that lies on a
+    // wall, a lip that thins to nothing, a post that breaks through a wall. Near their common
+    // edge the gap is a sliver of any element, so the nodes of one would lie in the balls of
+    // the other's facets at every size. Such faces take over each other's nodes there. Those
+    // of a lower number are laid first.
     void find_touching_faces() {
         touching_faces_.assign(topo_.faces.size(), {});
         for (const auto& edge : topo_.edges) {
@@ -1099,7 +1105,7 @@ class Filler {
             }
             for (const auto& [f, n] : sides) {
                 for (const auto& [g, m] : sides) {
-                    if (f != g && n.dot(m) < -kSeam) {
+                    if (f != g && n.dot(m) < -kNarrow) {
                         touching_faces_[f].push_back(g);
                     }
                 }
@@ -1606,14 +1612,16 @@ class Filler {
                 })) {
                 return;
             }
+            // A node opposite the end of a rim's segment lies on the ball of that segment.
+            const double clear = pack == kPack ? kEncroach * kTie : kBesideRim;
             bool free = true;
             seg_tree.walk(
                 [&](const Eigen::AlignedBox3d& box) { return free && box.contains(q->point); },
                 [&](std::uint32_t i) {
                     const Vec& a = points_[segments_[i].a].p;
                     const Vec& b = points_[segments_[i].b].p;
-                    free = free && (q->point - 0.5 * (a + b)).norm() >=
-                                       0.5 * kEncroach * kTie * (a - b).norm();
+                    free = free &&
+                           (q->point - 0.5 * (a + b)).norm() >= 0.5 * clear * (a - b).norm();
                 });
             if (!free) {
                 return;
@@ -1997,9 +2005,14 @@ class Filler {
         }
         // A region with no cell clear of the surface is a flat pocket between two drawings of
         // the same face. The part does without it, unless an edge of the part runs through it.
-        // In a thin part that is every region, so those that enclose something come first.
+        // In a thin part that is every region, so those that enclose something come first, and
+        // of these the ones that lie in the part: under a low step is a pocket of the part and
+        // over it one of air, and the edge between them shows as long as only one is taken.
+        struct Pocket {
+            double inside = 0.0, volume = 0.0;
+            std::vector<std::uint32_t> cells;
+        };
         for (const bool flat : {false, true}) {
-            std::vector<char> needed(to.size(), 0);
             std::unordered_set<std::uint64_t> lost;
             for (const Segment& s : segments_) {
                 if (!drawn.contains(pair_key(s.a, s.b))) {
@@ -2009,21 +2022,43 @@ class Filler {
             if (lost.empty()) {
                 break;
             }
-            for (std::uint32_t i = 0; i < all_.size(); ++i) {
-                if (!thin(root(i)) || on_flat(all_[i]) != flat) {
-                    continue;
-                }
+            const auto has_lost = [&](const Tet& t) {
                 for (std::size_t a = 0; a < 4; ++a) {
                     for (std::size_t b = a + 1; b < 4; ++b) {
-                        if (lost.contains(pair_key(all_[i][a], all_[i][b]))) {
-                            needed[root(i)] = 1;
+                        const auto side = pair_key(t[a], t[b]);
+                        if (lost.contains(side) && !drawn.contains(side)) {
+                            return true;
                         }
                     }
                 }
-            }
+                return false;
+            };
+            std::map<std::uint32_t, Pocket> needed;
             for (std::uint32_t i = 0; i < all_.size(); ++i) {
-                if (needed[root(i)] != 0) {
-                    take(i);
+                if (thin(root(i)) && on_flat(all_[i]) == flat && has_lost(all_[i])) {
+                    needed.try_emplace(root(i));
+                }
+            }
+            for (std::uint32_t i = 0; i < all_.size() && !needed.empty(); ++i) {
+                const auto it = needed.find(root(i));
+                if (it == needed.end()) {
+                    continue;
+                }
+                const Vec &a = points_[all_[i][0]].p, &b = points_[all_[i][1]].p,
+                          &c = points_[all_[i][2]].p, &d = points_[all_[i][3]].p;
+                const double volume = std::abs((b - a).cross(c - a).dot(d - a));
+                it->second.cells.push_back(i);
+                it->second.volume += volume;
+                it->second.inside += inside_(0.25 * (a + b + c + d)) ? volume : 0.0;
+            }
+            for (const bool in_part : {true, false}) {
+                for (const auto& [r, pocket] : needed) {
+                    if ((pocket.inside > 0.5 * pocket.volume) == in_part &&
+                        (in_part || std::ranges::any_of(pocket.cells, [&](std::uint32_t i) {
+                             return on_flat(all_[i]) == flat && has_lost(all_[i]);
+                         }))) {
+                        std::ranges::for_each(pocket.cells, take);
+                    }
                 }
             }
         }
@@ -2540,6 +2575,18 @@ class Filler {
             collect_facets();
         }
     }
+    // The area between the edges of a face and the segments along them. Of a face no wider
+    // than an edge bulges, that is a good part.
+    [[nodiscard]] double cut_off(std::uint32_t f) const {
+        double area = 0.0;
+        for (const Segment& s : segments_) {
+            if (std::ranges::count(edge_faces_[s.edge], f) > 0) {
+                const Vec &a = points_[s.a].p, &b = points_[s.b].p;
+                area += (b - a).norm() * nearest_on(s.edge, 0.5 * (a + b)).distance;
+            }
+        }
+        return area;
+    }
     // The mesh as a whole against the part: the area of every face and the volume. On a flat
     // face the facets fill the polygon of its edge nodes exactly. On a curved one the
     // difference is what the bulge of the facets explains.
@@ -2581,6 +2628,9 @@ class Filler {
             slack += spare[face.id];
             if (!left_open_.empty()) {
                 slack += kOpenArea * want;
+            }
+            if (std::abs(area[face.id] - want) > slack && flat.normal.isZero()) {
+                slack += cut_off(face.id);
             }
             if (std::abs(area[face.id] - want) > slack) {
                 if (!left_open_.empty()) {
